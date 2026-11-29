@@ -16,6 +16,7 @@ mod database;
 mod series;
 mod series_config;
 mod series_source;
+mod time_features;
 
 use std::{collections::HashSet, num::NonZeroUsize, path::PathBuf, time::Duration as StdDuration};
 
@@ -25,7 +26,7 @@ use burn_timestral::{ForecastOptions, TimestralForecaster};
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use series::{RasterOptions, RasterizedData};
-use series_config::{SeriesSpec, resolve_specs};
+use series_config::{ResolvedSpec, SeriesSpec, resolve_specs};
 
 pub use series_source::{LoadWindow, SeriesLoadError, SeriesSource, SeriesSourceMap};
 
@@ -35,6 +36,7 @@ pub use series::{
     TimeWindow, parse_duration,
 };
 pub use series_config::{SeriesArg, SourceOptions, parse_series_arg};
+pub use time_features::TimeFeature;
 
 /// Length of the forecast horizon.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -228,8 +230,14 @@ fn prepare_inputs_with_config(
     mode: ForecastMode,
 ) -> Result<PreparedInputs> {
     let target_specs = resolve_specs(&config.values, database_config)?;
-    let covariate_specs = resolve_specs(&config.covariates, database_config)?;
-    let known_specs = resolve_specs(&config.known_covariates, database_config)?;
+    let mut covariate_specs = resolve_specs(&config.covariates, database_config)?;
+    let mut known_specs = resolve_specs(&config.known_covariates, database_config)?;
+    for (name, spec) in &target_specs {
+        ensure!(
+            !matches!(spec, ResolvedSpec::TimeFeature(_)),
+            "Time features cannot be targets: {name:?} is reserved for covariates"
+        );
+    }
     let target_names: Vec<&str> = target_specs.iter().map(|(name, _)| *name).collect();
     for (name, _) in covariate_specs.iter().chain(&known_specs) {
         ensure!(
@@ -237,12 +245,41 @@ fn prepare_inputs_with_config(
             "Series {name:?} cannot be both target and covariate"
         );
     }
+    // Time features always provide history and future: a `time:` covariate gets
+    // an implicit known-covariate entry of the same name (and vice versa);
+    // an explicit entry on both sides is accepted; the implicit copy is then
+    // skipped, so no duplicate is created.
+    fn time_entries<'a>(specs: &[(&'a str, ResolvedSpec<'a>)]) -> Vec<(&'a str, ResolvedSpec<'a>)> {
+        specs
+            .iter()
+            .filter(|(_, spec)| matches!(spec, ResolvedSpec::TimeFeature(_)))
+            .cloned()
+            .collect()
+    }
+    let covariate_time = time_entries(&covariate_specs);
+    let known_time = time_entries(&known_specs);
+    for (name, spec) in known_time {
+        if !covariate_specs
+            .iter()
+            .any(|(existing, _)| *existing == name)
+        {
+            covariate_specs.push((name, spec));
+        }
+    }
+    for (name, spec) in covariate_time {
+        if !known_specs.iter().any(|(existing, _)| *existing == name) {
+            known_specs.push((name, spec));
+        }
+    }
     let external_names: HashSet<&str> = target_specs
         .iter()
         .chain(&covariate_specs)
         .chain(&known_specs)
-        .filter(|(_, spec)| spec.external)
-        .map(|(name, _)| *name)
+        .filter_map(|(name, spec)| {
+            spec.configured()
+                .filter(|spec| spec.external)
+                .map(|_| *name)
+        })
         .collect();
     let default_csv = config
         .input
@@ -252,13 +289,28 @@ fn prepare_inputs_with_config(
             headers: config.headers,
             time_column: target_specs
                 .iter()
-                .find_map(|(_, spec)| spec.positional_csv_time_column(path))
+                .filter_map(|(_, spec)| spec.configured())
+                .find_map(|spec| spec.positional_csv_time_column(path))
                 .or(config.source.time_column.as_deref())
                 .map(str::to_owned),
             value_columns: Vec::new(),
             exclude_columns: Vec::new(),
         });
 
+    // Resolve the timezone only when needed: for a `time:` feature or an
+    // explicit --timezone; otherwise None.
+    let uses_time_features = covariate_specs
+        .iter()
+        .chain(&known_specs)
+        .any(|(_, spec)| matches!(spec, ResolvedSpec::TimeFeature(_)));
+    let timezone = if uses_time_features || config.source.timezone.is_some() {
+        Some(
+            time_features::resolve_timezone(config.source.timezone.as_deref())
+                .map_err(|error| anyhow::anyhow!("Invalid --timezone: {error}"))?,
+        )
+    } else {
+        None
+    };
     let mut target_sources = resolve_sources(
         target_specs,
         "target series",
@@ -266,14 +318,16 @@ fn prepare_inputs_with_config(
         &config.source,
         database_config,
         &config.data_sources,
+        timezone,
     )?;
     let default_target_exclusions = if target_sources.is_empty() {
         // Columns owned by covariate selections sharing the default CSV file.
         covariate_specs
             .iter()
             .chain(&known_specs)
-            .filter(|(_, spec)| spec.shares_default_csv(config.input.as_deref()))
-            .map(|(_, spec)| {
+            .filter_map(|(_, spec)| spec.configured())
+            .filter(|spec| spec.shares_default_csv(config.input.as_deref()))
+            .map(|spec| {
                 spec.effective_value_column(&config.source)
                     .map(str::to_owned)
             })
@@ -281,21 +335,23 @@ fn prepare_inputs_with_config(
     } else {
         Vec::new()
     };
-    let covariates = resolve_sources(
+    let mut covariates = resolve_sources(
         covariate_specs,
         "covariate",
         default_csv.as_ref(),
         &config.source,
         database_config,
         &config.data_sources,
+        timezone,
     )?;
-    let known_sources = resolve_sources(
+    let mut known_sources = resolve_sources(
         known_specs,
         "known covariate",
         default_csv.as_ref(),
         &config.source,
         database_config,
         &config.data_sources,
+        timezone,
     )?;
     if target_sources.is_empty() {
         let mut default = default_csv.context("Database input requires --value")?;
@@ -304,6 +360,30 @@ fn prepare_inputs_with_config(
     }
 
     let timestamped = target_sources[0].1.is_timestamped();
+    let mut warnings = Vec::new();
+    if !timestamped {
+        // Time features are generated on the timestamp grid; without one they
+        // cannot be served, so skip them instead of failing the run.
+        for (label, sources) in [
+            ("covariate", &mut covariates),
+            ("known covariate", &mut known_sources),
+        ] {
+            sources.retain(|(selection, _source)| {
+                let is_time_feature =
+                    selection.is_some_and(|(_, spec)| matches!(spec, ResolvedSpec::TimeFeature(_)));
+                if is_time_feature {
+                    if let Some((name, _)) = selection {
+                        warnings.push(format!(
+                            "time features require timestamped series; skipping {name:?} as {label}"
+                        ));
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
     let all_sources = || {
         target_sources
             .iter()
@@ -356,7 +436,6 @@ fn prepare_inputs_with_config(
             ForecastMode::Live => Ok((grid.clone(), grid.following(horizon)?)),
         })
         .transpose()?;
-    let mut warnings = Vec::new();
     for name in config.data_sources.keys() {
         if !external_names.contains(name.as_str()) {
             warnings.push(format!(
@@ -367,7 +446,11 @@ fn prepare_inputs_with_config(
     let mut target_raw = Vec::new();
     for (selection, source) in target_sources {
         let (raw, raster) = load_series(&source, selection, grid.as_ref(), config)?;
-        target_raw.push((selection.map(|(_, spec)| spec), raw, raster));
+        target_raw.push((
+            selection.and_then(|(_, spec)| spec.configured()),
+            raw,
+            raster,
+        ));
     }
     let (context_grid, actual_grid) = match grids {
         Some(grids) => grids,
@@ -413,10 +496,10 @@ fn prepare_inputs_with_config(
         num_variates: 0,
         context_length: targets.context_length,
     };
-    let mut past_by_name: Vec<(&str, Vec<f32>)> = Vec::new();
+    let mut past_by_name: Vec<(&str, usize, Vec<f32>)> = Vec::new();
     for (selection, source) in covariates {
         let (raw, raster) = load_series(&source, selection, Some(&context_grid), config)?;
-        let spec = selection.map(|(_, spec)| spec);
+        let spec = selection.and_then(|(_, spec)| spec.configured());
         let prepared = prepare_context(
             &raw,
             spec,
@@ -426,7 +509,11 @@ fn prepare_inputs_with_config(
             &mut warnings,
         )?;
         if let Some((name, _)) = selection {
-            past_by_name.push((name, prepared.data.values.clone()));
+            past_by_name.push((
+                name,
+                prepared.data.num_variates,
+                prepared.data.values.clone(),
+            ));
         }
         past.values.extend(prepared.data.values);
         past.num_variates += prepared.data.num_variates;
@@ -440,7 +527,7 @@ fn prepare_inputs_with_config(
     for (selection, source) in known_sources {
         let (name, _) = selection.expect("known covariates are always named selections");
         let (raw, raster) = load_series(&source, selection, Some(&actual_grid), config)?;
-        let spec = selection.map(|(_, spec)| spec);
+        let spec = selection.and_then(|(_, spec)| spec.configured());
         let prepared = prepare_context(
             &raw,
             spec,
@@ -449,26 +536,38 @@ fn prepare_inputs_with_config(
             &config.source,
             &mut warnings,
         )?;
-        let past_values = past_by_name
+        let (_, past_channels, past_values) = past_by_name
             .iter()
-            .find(|(past_name, _)| *past_name == name)
-            .map(|(_, values)| values)
+            .find(|(past_name, _, _)| *past_name == name)
             .with_context(|| {
                 format!("Known covariate {name:?} requires a matching covariate history")
             })?;
         ensure!(
-            past_values.len() == targets.context_length,
+            past_values.len() == targets.context_length * past_channels,
             "Covariate history for {name:?} has {} values; expected {} context steps",
             past_values.len(),
-            targets.context_length
+            targets.context_length * past_channels
         );
         ensure!(
-            prepared.data.num_variates == 1,
-            "Expected exactly one known-future series for {name:?}"
+            prepared.data.num_variates == *past_channels,
+            "Known covariate {name:?} has {} future channels but its history has {past_channels}",
+            prepared.data.num_variates
         );
-        known.values.extend(past_values.iter().copied());
-        known.values.extend(prepared.data.values);
-        known.num_variates += 1;
+        // Channel-major over T+H: per channel, its history slice followed by
+        // its future slice. Both `past_values` and `prepared.data.values` are
+        // channel-major, so slice per channel instead of concatenating whole
+        // blocks (which would put channel 1's history at channel 0's future).
+        let t = targets.context_length;
+        let h = horizon;
+        for channel in 0..*past_channels {
+            known
+                .values
+                .extend(&past_values[channel * t..(channel + 1) * t]);
+            known
+                .values
+                .extend(&prepared.data.values[channel * h..(channel + 1) * h]);
+        }
+        known.num_variates += past_channels;
     }
 
     Ok(PreparedInputs {
@@ -488,27 +587,56 @@ fn prepare_inputs_with_config(
 
 /// A resolved series with its optional named spec and bound data source.
 type ResolvedSeries<'a> = (
-    Option<(&'a str, &'a SeriesSpec)>,
+    Option<(&'a str, ResolvedSpec<'a>)>,
     std::sync::Arc<dyn SeriesSource>,
 );
 
 fn resolve_sources<'a>(
-    specs: Vec<(&'a str, &'a SeriesSpec)>,
+    specs: Vec<(&'a str, ResolvedSpec<'a>)>,
     role: &str,
     default_csv: Option<&series_config::CsvSource>,
     options: &SourceOptions,
     database_config: Option<&database::ConfigFile>,
     data_sources: &SeriesSourceMap,
+    timezone: Option<chrono_tz::Tz>,
 ) -> Result<Vec<ResolvedSeries<'a>>> {
+    let origin = options
+        .from
+        .as_deref()
+        .map(|from| DateTime::parse_from_rfc3339(from).map(|time| time.with_timezone(&Utc)))
+        .transpose()
+        .context("Invalid --from timestamp; expected RFC 3339 with a timezone")?;
+    let step = options
+        .step
+        .as_deref()
+        .map(|step| {
+            series::parse_duration(step, "--step").and_then(|step| {
+                chrono::Duration::from_std(step).context("--step exceeds the supported duration")
+            })
+        })
+        .transpose()?;
     specs
         .into_iter()
         .map(|(name, spec)| {
-            let source = if spec.external {
-                spec.bind_external(name, data_sources)
-            } else {
-                spec.bind(default_csv, options, database_config)
-            }
-            .with_context(|| format!("Invalid {role} {name:?}"))?;
+            let source = match spec {
+                ResolvedSpec::TimeFeature(feature) => std::sync::Arc::new(
+                    // `timezone` is Some whenever a time feature is used
+                    // (resolved lazily above); fall back to UTC otherwise.
+                    time_features::TimeFeatureSource::new(
+                        feature,
+                        origin,
+                        step,
+                        timezone.unwrap_or(chrono_tz::UTC),
+                    ),
+                )
+                    as std::sync::Arc<dyn SeriesSource>,
+                ResolvedSpec::Configured(spec) => if spec.external {
+                    spec.bind_external(name, data_sources)
+                } else {
+                    spec.bind(default_csv, options, database_config)
+                }
+                .with_context(|| format!("Invalid {role} {name:?}"))?,
+            };
             Ok((Some((name, spec)), source))
         })
         .collect()
@@ -516,11 +644,13 @@ fn resolve_sources<'a>(
 
 fn load_series(
     source: &std::sync::Arc<dyn SeriesSource>,
-    selection: Option<(&str, &SeriesSpec)>,
+    selection: Option<(&str, ResolvedSpec)>,
     grid: Option<&GridSpec>,
     config: &ForecastConfig,
 ) -> Result<(Vec<RawSeries>, RasterOptions)> {
-    let (label, spec) = selection.map_or(("CSV targets", None), |(name, spec)| (name, Some(spec)));
+    let (label, spec) = selection.map_or(("CSV targets", None), |(name, spec)| {
+        (name, spec.configured())
+    });
     let (raster, window) = RasterOptions::for_input(
         grid,
         spec.and_then(|spec| spec.aggregation)
@@ -533,7 +663,9 @@ fn load_series(
         .load(window)
         .with_context(|| format!("Failed to load {label:?}"))?;
     ensure!(!raw.is_empty(), "No series were selected for {label:?}");
-    if spec.is_some() {
+    // Configured named series contribute exactly one channel renamed to
+    // the selection name; time features keep their per-channel names.
+    if matches!(selection, Some((_, ResolvedSpec::Configured(_)))) {
         ensure!(raw.len() == 1, "Expected exactly one series for {label:?}");
         raw[0].name = label.to_owned();
     }
@@ -630,6 +762,7 @@ mod tests {
                 from: Some(START.into()),
                 to: Some(CUTOFF.into()),
                 step: Some("5m".into()),
+                timezone: None,
                 fill: None,
                 max_fill_gap: None,
             },
@@ -873,6 +1006,182 @@ mod tests {
         assert!(inputs.warnings.iter().any(|warning| {
             warning.contains("Data source \"unused\" is registered but not referenced")
         }));
+    }
+
+    #[test]
+    fn time_feature_covariate_is_automatically_known_over_history_and_horizon() {
+        let mut config = config();
+        config.covariates = vec![parse_series_arg("time:weekday").unwrap()];
+        config.known_covariates = Vec::new();
+        config.source.timezone = Some("UTC".into());
+        let inputs = prepare_live_inputs(&config).unwrap();
+        let past = inputs.past_covariates.unwrap();
+        // Two channels (sin, cos) over the 2-step context.
+        assert_eq!(past.num_variates, 2);
+        assert_eq!(past.context_length, 2);
+        let known = inputs.known_covariates.unwrap();
+        assert_eq!(known.num_variates, 2);
+        assert_eq!(known.context_length, 5);
+        assert_eq!(known.values.len(), 10);
+        // 2026-01-02 is a Friday (weekday 4); the fractional angle advances by
+        // 5 minutes per step. Channel-major over T+H: [sin (T=2 + H=3), cos].
+        for (i, (&sin, &cos)) in known.values[..5].iter().zip(&known.values[5..]).enumerate() {
+            let seconds = 300.0 * i as f64; // 5m grid from 00:00
+            let angle = std::f64::consts::TAU * (4.0 + seconds / 86_400.0) / 7.0;
+            assert!((sin - angle.sin() as f32).abs() < 1e-6, "sin slot {i}");
+            assert!((cos - angle.cos() as f32).abs() < 1e-6, "cos slot {i}");
+        }
+        assert!(inputs.warnings.is_empty());
+    }
+
+    #[test]
+    fn redundant_time_feature_on_both_lists_is_accepted() {
+        let mut config = config();
+        config.covariates = vec![parse_series_arg("time:weekend").unwrap()];
+        config.known_covariates = vec![parse_series_arg("time:weekend").unwrap()];
+        config.source.timezone = Some("UTC".into());
+        let inputs = prepare_live_inputs(&config).unwrap();
+        let known = inputs.known_covariates.unwrap();
+        assert_eq!(known.num_variates, 1);
+        assert_eq!(known.context_length, 5);
+        // 2026-01-02 (Friday) is no weekend.
+        assert_eq!(known.values, vec![0.0; 5]);
+    }
+
+    #[test]
+    fn time_feature_is_rejected_as_target_and_unknown_features_fail_to_parse() {
+        let mut target_config = config();
+        target_config.values = vec![parse_series_arg("time:hour").unwrap()];
+        let error = prepare_live_inputs(&target_config).unwrap_err();
+        assert!(format!("{error:#}").contains("Time features cannot be targets"));
+
+        let mut config = config();
+        config.covariates = vec![parse_series_arg("time:foo").unwrap()];
+        let error = prepare_live_inputs(&config).unwrap_err();
+        assert!(format!("{error:#}").contains("weekday, hour, weekend, month"));
+    }
+
+    #[test]
+    fn row_indexed_csv_skips_time_features_with_a_warning() {
+        let mut config = config();
+        config.input =
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/indexed_rows.csv"));
+        config.source.time_column = None;
+        config.source.from = None;
+        config.source.to = None;
+        config.source.step = None;
+        config.horizon = HorizonSpec::Steps(NonZeroUsize::new(1).unwrap());
+        config.covariates = vec![
+            parse_series_arg("time:weekday").unwrap(),
+            parse_series_arg("temp={value_column='temperature'}").unwrap(),
+        ];
+        let inputs = prepare_inputs(&config).unwrap();
+        assert!(
+            inputs
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("skipping \"time:weekday\""))
+        );
+        // The plain CSV covariate survives; the time feature is gone.
+        let past = inputs.past_covariates.unwrap();
+        assert_eq!(past.num_variates, 1);
+        assert!(inputs.known_covariates.is_none());
+    }
+
+    #[test]
+    fn time_feature_known_join_is_channel_major_with_position_varying_values() {
+        // Use time:hour with a 1h grid so every grid point has a different
+        // angle; a wrong (block-wise) join would mix history and future.
+        let mut config = config();
+        config.source.step = Some("1h".into());
+        config.source.from = Some("2026-01-02T00:00:00Z".into());
+        config.source.to = Some("2026-01-02T06:00:00Z".into());
+        config.horizon = HorizonSpec::Steps(NonZeroUsize::new(2).unwrap());
+        config.covariates = vec![parse_series_arg("time:hour").unwrap()];
+        config.source.timezone = Some("UTC".into());
+        let inputs = prepare_live_inputs(&config).unwrap();
+        let known = inputs.known_covariates.unwrap();
+        // Live mode: context T=6 (00:00..05:00), horizon H=2 (06:00, 07:00).
+        assert_eq!(known.context_length, 8);
+        assert_eq!(known.num_variates, 2);
+        let expected_sin =
+            |hour: f64| (std::f64::consts::TAU * hour * 3600.0 / 86_400.0).sin() as f32;
+        let expected_cos =
+            |hour: f64| (std::f64::consts::TAU * hour * 3600.0 / 86_400.0).cos() as f32;
+        // Channel-major: sin channel holds [T=6 values, H=2 values].
+        for (t, hour) in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0].iter().enumerate() {
+            assert!(
+                (known.values[t] - expected_sin(*hour)).abs() < 1e-6,
+                "sin slot {t}"
+            );
+            assert!(
+                (known.values[8 + t] - expected_cos(*hour)).abs() < 1e-6,
+                "cos slot {t}"
+            );
+        }
+    }
+
+    #[test]
+    fn time_feature_only_as_known_covariate_gets_an_automatic_history() {
+        let mut config = config();
+        config.covariates = Vec::new();
+        config.known_covariates = vec![parse_series_arg("time:hour").unwrap()];
+        config.source.timezone = Some("UTC".into());
+        let inputs = prepare_live_inputs(&config).unwrap();
+        // Auto-known added the matching past entry, so both tensors exist.
+        assert_eq!(inputs.past_covariates.unwrap().num_variates, 2);
+        let known = inputs.known_covariates.unwrap();
+        assert_eq!(known.num_variates, 2);
+        assert_eq!(known.context_length, 5);
+    }
+
+    #[test]
+    fn time_feature_works_in_backtest_mode_with_tail_actuals() {
+        let mut config = config();
+        config.source.to = Some("2026-01-02T00:20:00Z".into());
+        config.horizon = HorizonSpec::Steps(NonZeroUsize::new(2).unwrap());
+        config.covariates = vec![parse_series_arg("time:weekend").unwrap()];
+        config.source.timezone = Some("UTC".into());
+        let inputs = prepare_inputs(&config).unwrap();
+        // Both CSV columns are targets (no CSV covariate excludes `temperature`).
+        assert_eq!(
+            inputs.target_actual,
+            [Some(30.0), Some(40.0), Some(3.0), Some(4.0)]
+        );
+        let known = inputs.known_covariates.unwrap();
+        // Context 2026-01-02 00:00/00:05 + horizon 00:10/00:15, all Friday.
+        assert_eq!(known.context_length, 4);
+        assert_eq!(known.values, vec![0.0; 4]);
+    }
+
+    #[test]
+    fn toml_entry_shadows_the_time_prefix() {
+        // A configured series named `time:weekday` (quoted TOML key) wins over
+        // the reserved prefix and is treated as a normal CSV covariate.
+        let mut config = config();
+        let toml = r#"
+            [covariates."time:weekday"]
+            value_column = "temperature"
+        "#;
+        let database_config: database::ConfigFile = toml::from_str(toml).unwrap();
+        config.covariates = vec![parse_series_arg("time:weekday").unwrap()];
+        config.source.timezone = Some("UTC".into());
+        let inputs =
+            prepare_inputs_with_config(&config, Some(&database_config), ForecastMode::Live)
+                .unwrap();
+        // One plain CSV channel over the 2-step context, no known twin.
+        let past = inputs.past_covariates.unwrap();
+        assert_eq!(past.num_variates, 1);
+        assert_eq!(past.values, [1.0, 2.0]);
+        assert!(inputs.known_covariates.is_none());
+    }
+
+    #[test]
+    fn invalid_timezone_fails_with_a_clear_message() {
+        let mut config = config();
+        config.source.timezone = Some("Mars/Olympus".into());
+        let error = prepare_live_inputs(&config).unwrap_err();
+        assert!(format!("{error:#}").contains("Invalid --timezone"));
     }
 
     #[test]

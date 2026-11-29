@@ -37,6 +37,9 @@ pub struct SourceOptions {
     /// Grid interval for timestamped sources (e.g. 30s, 5m, 1h).
     #[arg(long)]
     pub step: Option<String>,
+    /// Timezone for `time:` features: an IANA name (e.g. Europe/Berlin) or 'local' for the system zone; defaults to UTC.
+    #[arg(long)]
+    pub timezone: Option<String>,
     /// Default gap fill rule for targets and covariates.
     #[arg(long, value_enum)]
     pub fill: Option<FillMethod>,
@@ -197,31 +200,56 @@ impl crate::series_source::SeriesSource for CsvSource {
     }
 }
 
+/// A resolved series selection: either a configured TOML/inline spec or a
+/// synthetic `time:` feature generated from the timestamp grid.
+#[derive(Clone, Copy, Debug)]
+pub enum ResolvedSpec<'a> {
+    /// A TOML `[series]`/`[covariates]` entry or `name={...}` inline definition.
+    Configured(&'a SeriesSpec),
+    /// A `time:`-prefixed name; only valid as a covariate, never as a target.
+    TimeFeature(crate::time_features::TimeFeature),
+}
+
+impl<'a> ResolvedSpec<'a> {
+    /// The configured spec, if this selection is not a `time:` feature.
+    pub fn configured(&self) -> Option<&'a SeriesSpec> {
+        match self {
+            Self::Configured(spec) => Some(spec),
+            Self::TimeFeature(_) => None,
+        }
+    }
+}
+
 pub fn resolve_specs<'a>(
     selections: &'a [SeriesArg],
     config: Option<&'a ConfigFile>,
-) -> Result<Vec<(&'a str, &'a SeriesSpec)>> {
+) -> Result<Vec<(&'a str, ResolvedSpec<'a>)>> {
     let mut names = HashSet::new();
     selections
         .iter()
         .map(|selection| {
             let name = selection.name.as_str();
             ensure!(names.insert(name), "Duplicate series {name:?}");
-            let spec = selection
-                .inline
-                .as_ref()
-                .or_else(|| {
-                    config.and_then(|config| {
-                        config
-                            .series
-                            .get(name)
-                            .or_else(|| config.covariates.get(name))
-                    })
-                })
-                .with_context(|| {
-                    format!("Unknown series {name:?}; define it in --config or inline")
-                })?;
-            Ok((name, spec))
+            if let Some(inline) = selection.inline.as_ref() {
+                return Ok((name, ResolvedSpec::Configured(inline)));
+            }
+            if let Some(spec) = config.and_then(|config| {
+                config
+                    .series
+                    .get(name)
+                    .or_else(|| config.covariates.get(name))
+            }) {
+                return Ok((name, ResolvedSpec::Configured(spec)));
+            }
+            // Reserved prefix, resolved only when no TOML/inline entry exists.
+            if let Some(feature) = name.strip_prefix("time:") {
+                let feature = crate::time_features::TimeFeature::parse(feature)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                return Ok((name, ResolvedSpec::TimeFeature(feature)));
+            }
+            Err(anyhow::anyhow!(
+                "Unknown series {name:?}; define it in --config or inline"
+            ))
         })
         .collect()
 }
@@ -393,6 +421,7 @@ mod tests {
             from: None,
             to: None,
             step: None,
+            timezone: None,
             fill: None,
             max_fill_gap: None,
         }

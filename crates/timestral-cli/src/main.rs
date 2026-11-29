@@ -136,6 +136,15 @@ Database example:
 
 Use --value, --covariate, and --known-covariate repeatedly with names under [series] in TOML or 'name={...}' inline definitions.
 A --known-covariate supplies the forecast-window values and needs a matching --covariate with the same name for its history.
+
+Time features (no data source needed; generated from the timestamp grid):
+  timestral-cli series.csv 24 --headers --time-column time \
+      --from 2026-01-01T00:00:00Z --to 2026-01-04T00:00:00Z --step 1h \
+      --covariate 'time:weekday' --covariate 'time:hour' --covariate 'time:weekend'
+Valid time features: weekday, hour, weekend, month. Each time: covariate automatically also
+supplies the forecast window (known covariate), so no separate --known-covariate is needed.
+All features except weekend use fractional angles that move at every grid step, even at sub-daily --step;
+add --timezone Europe/Berlin (or 'local') to evaluate features in another zone (default: UTC, matching the time grid).
 --time-column and --value-column are defaults for all series; explicit columns in a series definition override them.
 Without a positional CSV file, provide only HORIZON and a connection in each database series or as --connection.
 HORIZON accepts a positive step count or a duration such as 72h; durations require timestamped series and must be a multiple of --step.
@@ -528,6 +537,49 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn time_feature_covariate_parses_without_inline_spec_and_flows_through() {
+        let options = parse(&[
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/irregular.csv"),
+            "1",
+            "--headers",
+            "--time-column",
+            "time",
+            "--from",
+            "2026-01-02T00:00:00Z",
+            "--to",
+            "2026-01-02T00:02:00Z",
+            "--step",
+            "1m",
+            "--timezone",
+            "UTC",
+            "--covariate",
+            "time:hour",
+            "--covariate",
+            "time:weekend",
+        ])
+        .unwrap();
+        assert_eq!(options.source.timezone.as_deref(), Some("UTC"));
+        let inputs = super::prepare_inputs(&options, &mut std::io::sink()).unwrap();
+        // time:hour (sin, cos) + time:weekend over the 1-step context.
+        let past = inputs.past_covariates.unwrap();
+        assert_eq!(past.num_variates, 3);
+        // Both time features are automatically known over context + horizon.
+        let known = inputs.known_covariates.unwrap();
+        assert_eq!(known.num_variates, 3);
+        assert_eq!(known.context_length, 2);
+        // Channel-major over T+H: [hour_sin (ctx+future), hour_cos, weekend].
+        // 2026-01-02 00:00 UTC is midnight: hour angle 0 (sin 0, cos 1); Friday is no weekend.
+        assert!(known.values[0].abs() < 1e-6); // hour_sin context 00:00
+        // Future 00:01 -> 60 s of day, not exactly zero.
+        let angle_1m = std::f64::consts::TAU * 60.0 / 86_400.0;
+        assert!((known.values[1] - angle_1m.sin() as f32).abs() < 1e-6); // hour_sin future 00:01
+        assert!((known.values[2] - 1.0).abs() < 1e-6); // hour_cos context 00:00
+        assert!((known.values[3] - angle_1m.cos() as f32).abs() < 1e-6); // hour_cos future 00:01
+        assert_eq!(known.values[4], 0.0); // weekend context, Friday
+        assert_eq!(known.values[5], 0.0); // weekend future
     }
 
     #[test]

@@ -130,6 +130,20 @@ timestral-cli load.csv 24 --config sources.toml --headers \
 
 Use `csv = "weather.csv"` instead of `connection` for a separate CSV. For a timestamped file with headers, also set `headers = true` and either a global `--time-column` or a per-series `time_column`. Relative CSV paths are interpreted from the working directory. A series using the positional CSV inherits its timestamp column from the global `--time-column` or a target definition for that file if it does not specify its own.
 
+## Time features
+
+A covariate name with the reserved `time:` prefix needs no CSV or database source and no `[series]` entry: the values are generated from the timestamp grid itself. Valid features are `weekday`, `hour`, `weekend`, and `month`. `weekday`, `hour`, and `month` are emitted as fractional sin/cos angle pairs (`time:weekday_sin`/`time:weekday_cos`, etc.), so the value moves at every `--step`; `weekend` is a binary 0/1 flag. Because time features are known for the future as well as the past, each `time:` covariate is automatically also supplied as a known covariate over the horizon.
+
+```sh
+timestral-cli 96h --config sources.toml --connection influx \
+  --time-column time --value-column value \
+  --value 'load={table="W",filters={entity_id="consumption"}}' \
+  --covariate 'time:weekday' --covariate 'time:hour' --covariate 'time:weekend' \
+  --from 2026-06-01T00:00:00Z --to 2026-06-10T00:00:00Z --step 1h
+```
+
+Features are computed after converting each grid timestamp to `--timezone` (default: UTC, matching the time grid; use `--timezone local` for the system zone or an IANA name such as `Europe/Berlin`). A `time:` name is only resolved this way when no TOML or inline definition of the same name exists. Time features cannot be targets, and they require a timestamped target grid; a row-indexed CSV target makes them skipped with a warning.
+
 ## Options
 
 Run `cargo run --package timestral-cli -- --help` to see all options. CSV input uses `<INPUT> <HORIZON>`; database input uses only `<HORIZON>`, with `--connection <name>` as a default or `connection` in each series definition. A horizon can be a positive step count or, for timestamped sources, a duration such as `4h`; at `--step 5m`, both `48` and `4h` reserve the same backtest window. Database input additionally requires `--config`, at least one `--value`, `--from`, `--to`, and `--step`. `--out-plot`, `--plot-days`, `--backend`, `--model-dir`, and `--variant` work for both inputs.

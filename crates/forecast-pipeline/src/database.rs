@@ -83,7 +83,10 @@ impl std::fmt::Debug for ConfigFile {
         debug
             .field("influx_url", &self.influx_url)
             .field("influx_db", &self.influx_db)
-            .field("influx_token", &self.influx_token.as_ref().map(|_| "<redacted>"));
+            .field(
+                "influx_token",
+                &self.influx_token.as_ref().map(|_| "<redacted>"),
+            );
         debug.finish()
     }
 }
@@ -935,6 +938,7 @@ query_interval = "90s"
                         crate::ForecastMode::Live => "2026-01-02T00:01:00Z".into(),
                     }),
                     step: Some("1m".into()),
+                    timezone: None,
                     fill: None,
                     max_fill_gap: None,
                 },
