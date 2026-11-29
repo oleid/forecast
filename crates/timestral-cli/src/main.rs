@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum, error::ErrorKind};
 use forecast_pipeline::{
     self as pipeline, Aggregation, ForecastBackend as Backend, ForecastConfig, GridSpec,
-    HorizonSpec, PreparedInputs, QueryWindowSuccess, SeriesArg, SourceOptions, TimestralVariant,
-    parse_duration, parse_series_arg,
+    HorizonSpec, PreparedInputs, SeriesArg, SourceOptions, TimestralVariant, parse_duration,
+    parse_series_arg,
 };
 use std::{
     ffi::OsString,
@@ -66,6 +66,8 @@ fn pipeline_config(options: &CliOptions) -> ForecastConfig {
         aggregation: options.aggregation,
         values: options.values.clone(),
         covariates: options.covariates.clone(),
+        known_covariates: options.known_covariates.clone(),
+        data_sources: pipeline::SeriesSourceMap::new(),
         source: options.source.clone(),
     }
 }
@@ -94,20 +96,6 @@ fn forecast_start(
     }
 }
 
-fn write_query_progress(
-    stderr: &mut impl Write,
-    source: &str,
-    progress: &QueryWindowSuccess,
-) -> io::Result<()> {
-    writeln!(
-        stderr,
-        "INFO: Loaded {source} query window [{}, {}) in {:?}",
-        progress.from.to_rfc3339(),
-        progress.to.to_rfc3339(),
-        progress.elapsed
-    )
-}
-
 fn log_prepared_inputs(inputs: &PreparedInputs, stderr: &mut impl Write) -> io::Result<()> {
     if let Some((requested_to, effective_to)) = inputs.adjusted_window {
         writeln!(
@@ -116,9 +104,6 @@ fn log_prepared_inputs(inputs: &PreparedInputs, stderr: &mut impl Write) -> io::
             requested_to.to_rfc3339(),
             effective_to.to_rfc3339()
         )?;
-    }
-    for progress in &inputs.query_progress {
-        write_query_progress(stderr, &progress.source, &progress.window)?;
     }
     for warning in &inputs.warnings {
         writeln!(stderr, "WARN: {warning}")?;
@@ -149,7 +134,8 @@ Database example:
       --value 'household={table="W",filters={entity_id="household"}}' \
       --from 2026-01-01T00:00:00Z --to 2026-11-24T00:00:00Z --step 1h
 
-Use --value and --covariate repeatedly with names under [series] in TOML or 'name={...}' inline definitions.
+Use --value, --covariate, and --known-covariate repeatedly with names under [series] in TOML or 'name={...}' inline definitions.
+A --known-covariate supplies the forecast-window values and needs a matching --covariate with the same name for its history.
 --time-column and --value-column are defaults for all series; explicit columns in a series definition override them.
 Without a positional CSV file, provide only HORIZON and a connection in each database series or as --connection.
 HORIZON accepts a positive step count or a duration such as 72h; durations require timestamped series and must be a multiple of --step.
@@ -191,6 +177,11 @@ struct CliOptions {
     /// Historical covariate: a TOML name or name={...} inline definition (repeatable).
     #[arg(long = "covariate", value_parser = parse_series_arg)]
     covariates: Vec<SeriesArg>,
+    /// Known-future covariate: a TOML name or name={...} inline definition (repeatable).
+    /// Provides the forecast-window values and requires a matching --covariate
+    /// with the same name for its history.
+    #[arg(long = "known-covariate", value_parser = parse_series_arg)]
+    known_covariates: Vec<SeriesArg>,
     #[command(flatten, next_help_heading = "Source and grid options")]
     source: SourceOptions,
 }
@@ -506,32 +497,101 @@ mod tests {
 
     #[test]
     fn rejects_invalid_covariates_before_loading_target_data() {
-        for (extra, diagnostic) in [
-            (
-                vec!["--covariate", "unlisted"],
-                "Unknown series \"unlisted\"",
-            ),
-            (
-                vec!["--covariate", "x={value_column='1'}", "--covariate", "x"],
-                "Duplicate series \"x\"",
-            ),
-            (
-                vec![
-                    "--covariate",
-                    "x={value_column='1',csv='other.csv',connection='db'}",
-                ],
-                "mutually exclusive",
-            ),
-            (
-                vec!["--covariate", "x={value_column='2',time_column='1'}"],
-                "Cannot mix absolute timestamps and row indices",
-            ),
-        ] {
-            let options = parse(&[vec!["nonexistent.csv", "2"], extra].concat()).unwrap();
-            let error = super::prepare_inputs(&options, &mut Vec::new()).unwrap_err();
-            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        for flag in ["--covariate", "--known-covariate"] {
+            for (extra, diagnostic) in [
+                (vec![flag, "unlisted"], "Unknown series \"unlisted\""),
+                (
+                    vec![flag, "x={value_column='1'}", flag, "x"],
+                    "Duplicate series \"x\"",
+                ),
+                (
+                    vec![flag, "x={value_column='1',csv='other.csv',connection='db'}"],
+                    "mutually exclusive",
+                ),
+                (
+                    vec![flag, "x={value_column='2',time_column='1'}"],
+                    "Cannot mix absolute timestamps and row indices",
+                ),
+            ] {
+                let options = parse(&[vec!["nonexistent.csv", "2"], extra].concat()).unwrap();
+                let error = super::prepare_inputs(&options, &mut Vec::new()).unwrap_err();
+                assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+            }
         }
         assert!(parse(&["series.csv", "2", "--covariate", "x={value_colum='1'}"]).is_err());
+        assert!(
+            parse(&[
+                "series.csv",
+                "2",
+                "--known-covariate",
+                "x={value_colum='1'}"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn known_covariate_joins_history_and_forecast_window() {
+        let options = parse(&[
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/irregular.csv"),
+            "1",
+            "--headers",
+            "--value",
+            "house={value_column='target',aggregation='last'}",
+            "--time-column",
+            "time",
+            "--from",
+            "2026-01-02T00:00:00Z",
+            "--to",
+            "2026-01-02T00:02:00Z",
+            "--step",
+            "1m",
+            "--covariate",
+            "air={value_column='pv',aggregation='last'}",
+            "--known-covariate",
+            "air={value_column='pv',aggregation='last'}",
+        ])
+        .unwrap();
+        let inputs = super::prepare_inputs(&options, &mut Vec::new()).unwrap();
+
+        assert_eq!(inputs.target_names, ["house"]);
+        assert_eq!(inputs.targets.values, [6.0]);
+        assert_eq!(inputs.target_actual, [Some(8.0)]);
+        assert_eq!(inputs.past_covariates.unwrap().values, [20.0]);
+        let known = inputs.known_covariates.unwrap();
+        assert_eq!(known.values, [20.0, 40.0]);
+        assert_eq!(known.context_length, 2);
+        assert_eq!(known.num_variates, 1);
+        assert_eq!(inputs.horizon_steps, 1);
+    }
+
+    #[test]
+    fn known_covariate_requires_a_matching_covariate_history() {
+        let options = parse(&[
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/irregular.csv"),
+            "1",
+            "--headers",
+            "--value",
+            "house={value_column='target',aggregation='last'}",
+            "--time-column",
+            "time",
+            "--from",
+            "2026-01-02T00:00:00Z",
+            "--to",
+            "2026-01-02T00:02:00Z",
+            "--step",
+            "1m",
+            "--covariate",
+            "other={value_column='target',aggregation='last'}",
+            "--known-covariate",
+            "air={value_column='pv',aggregation='last'}",
+        ])
+        .unwrap();
+        let error = super::prepare_inputs(&options, &mut Vec::new()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("requires a matching covariate history"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -728,7 +788,6 @@ mod tests {
         assert!(!help.to_string().contains("--value-columns"));
         assert!(help.to_string().contains("--time-column <TIME_COLUMN>"));
         assert!(help.to_string().contains("--value-column <VALUE_COLUMN>"));
-        assert!(help.to_string().contains("--query-interval"));
         assert!(
             help.to_string()
                 .contains("timestral-cli 24 --connection solar-prod")
@@ -741,28 +800,6 @@ mod tests {
             parse(&["--version"]).unwrap_err().kind(),
             ErrorKind::DisplayVersion
         );
-    }
-
-    #[test]
-    fn validates_query_interval_and_rejects_it_for_csv_only() {
-        let options = parse(&["series.csv", "24", "--query-interval", "1d"]).unwrap();
-        assert_eq!(
-            options.source.query_interval,
-            Some(chrono::Duration::days(1))
-        );
-        let error = super::pipeline::prepare_inputs(&super::pipeline_config(&options)).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "--query-interval requires a database target or covariate"
-        );
-        for interval in ["0s", "2", "3weeks", "18446744073709551615d"] {
-            assert_eq!(
-                parse(&["series.csv", "24", "--query-interval", interval])
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::ValueValidation
-            );
-        }
     }
 
     #[test]

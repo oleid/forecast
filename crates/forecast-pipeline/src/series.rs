@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use clap::ValueEnum;
 use serde::Deserialize;
 
-pub(crate) type TimeWindow = (DateTime<Utc>, DateTime<Utc>);
+pub type TimeWindow = (DateTime<Utc>, DateTime<Utc>);
 
 /// Coordinate of an observation on a timestamp or row-index grid.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -91,6 +91,9 @@ impl GridSpec {
     }
 
     /// Returns the number of grid steps.
+    // A grid is always nonempty (`from_window` and `index` reject length 0),
+    // so an `is_empty` predicate would be misleading.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.length
     }
@@ -104,7 +107,7 @@ impl GridSpec {
         let step_ns = u128::try_from(step_ns)?;
         let duration_ns = duration.as_nanos();
         ensure!(
-            duration_ns % step_ns == 0,
+            duration_ns.is_multiple_of(step_ns),
             "HORIZON duration must be an exact multiple of --step"
         );
         let steps = usize::try_from(duration_ns / step_ns).context("HORIZON is too large")?;
@@ -946,7 +949,7 @@ mod tests {
         let options = RasterOptions::for_grid(&grid, Aggregation::Last, None).unwrap();
         let fills = HashMap::from([("target".into(), FillMethod::Hold)]);
         let context_values =
-            rasterize_with_mask(&[input.clone()], &context, &fills, &options).unwrap();
+            rasterize_with_mask(std::slice::from_ref(&input), &context, &fills, &options).unwrap();
         assert_eq!(context_values.data.values, [1.0, 1.0]);
         assert_eq!(context_values.filled, [false, true]);
         assert_eq!(

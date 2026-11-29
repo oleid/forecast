@@ -10,8 +10,8 @@ use serde::Deserialize;
 
 #[cfg(feature = "csv")]
 use crate::csv_input;
-use crate::database::{ConfigFile, DatabaseSource, QueryWindowSuccess};
-use crate::series::{Aggregation, FillMethod, RawSeries, TimeWindow, parse_duration};
+use crate::database::{ConfigFile, DatabaseSource};
+use crate::series::{Aggregation, FillMethod, RawSeries, parse_duration};
 
 #[derive(Clone, Debug, Args)]
 /// Shared defaults for resolving and loading target and covariate sources.
@@ -37,9 +37,6 @@ pub struct SourceOptions {
     /// Grid interval for timestamped sources (e.g. 30s, 5m, 1h).
     #[arg(long)]
     pub step: Option<String>,
-    /// Maximum database query interval (e.g. 1d); defaults to the full window, shrinking on file limits.
-    #[arg(long, value_parser = parse_query_interval)]
-    pub query_interval: Option<Duration>,
     /// Default gap fill rule for targets and covariates.
     #[arg(long, value_enum)]
     pub fill: Option<FillMethod>,
@@ -75,10 +72,9 @@ impl SourceOptions {
     }
 }
 
-fn parse_query_interval(input: &str) -> Result<Duration, String> {
-    let duration = parse_duration(input, "--query-interval").map_err(|error| error.to_string())?;
-    Duration::from_std(duration)
-        .map_err(|_| "--query-interval exceeds the supported duration".into())
+fn parse_query_interval(input: &str) -> Result<Duration> {
+    let duration = parse_duration(input, "query_interval")?;
+    Duration::from_std(duration).context("query_interval exceeds the supported duration")
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -97,6 +93,14 @@ pub struct SeriesSpec {
     pub max_hold: Option<String>,
     pub fill: Option<FillMethod>,
     pub max_fill_gap: Option<String>,
+    /// Maximum database query interval (e.g. 1d); defaults to the full
+    /// window, shrinking on file limits. Database sources only.
+    pub query_interval: Option<String>,
+    /// Binds the series from the pipeline's data-source registry instead of
+    /// a configured CSV or database source. Crate-internal: `SeriesSpec`
+    /// itself is not exported from the crate root.
+    #[serde(default)]
+    pub(crate) external: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -137,78 +141,59 @@ fn parse_inline(text: &str) -> Result<SeriesSpec, toml::de::Error> {
     toml::from_str::<InlineSpec>(text).map(|entry| entry.series)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CsvSource<'a> {
-    path: &'a Path,
-    headers: bool,
-    time_column: Option<&'a str>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CsvSource {
+    pub(crate) path: PathBuf,
+    pub(crate) headers: bool,
+    pub(crate) time_column: Option<String>,
+    /// Value columns to load; empty selects all columns except time and exclusions.
+    pub(crate) value_columns: Vec<String>,
+    /// Columns owned by other selections sharing this file.
+    pub(crate) exclude_columns: Vec<String>,
 }
 
-pub enum Source<'a> {
-    Csv(CsvSource<'a>),
-    Database(DatabaseSource<'a>),
-}
-
-impl<'a> Source<'a> {
-    pub fn default_csv(path: &'a Path, headers: bool, time_column: Option<&'a str>) -> Self {
-        Self::Csv(CsvSource {
-            path,
-            headers,
-            time_column,
-        })
-    }
-
-    pub fn is_timestamped(&self) -> bool {
-        match self {
-            Self::Csv(csv) => csv.time_column.is_some(),
-            Self::Database(_) => true,
+impl crate::series_source::SeriesSource for CsvSource {
+    fn load(
+        &self,
+        window: crate::series_source::LoadWindow,
+    ) -> std::result::Result<Vec<RawSeries>, crate::series_source::SeriesLoadError> {
+        let window = match window {
+            crate::series_source::LoadWindow::Window(window) => Some(window),
+            crate::series_source::LoadWindow::Entire => None,
+        };
+        #[cfg(feature = "csv")]
+        {
+            let file = File::open(&self.path).map_err(|error| {
+                crate::series_source::SeriesLoadError::Other(
+                    format!("Failed to open {}: {error}", self.path.display()).into(),
+                )
+            })?;
+            let exclude_columns = self
+                .exclude_columns
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            csv_input::load_window(
+                file,
+                self.headers,
+                self.time_column.as_deref(),
+                &self.value_columns,
+                &exclude_columns,
+                window,
+            )
+            .map_err(|error| crate::series_source::SeriesLoadError::Other(error.into()))
         }
-    }
-
-    pub fn load(
-        self,
-        columns: &[String],
-        exclude_columns: &[&str],
-        window: Option<TimeWindow>,
-        query_interval: Option<Duration>,
-        on_query_success: &mut impl FnMut(QueryWindowSuccess) -> std::io::Result<()>,
-    ) -> Result<Vec<RawSeries>> {
         #[cfg(not(feature = "csv"))]
-        let _ = exclude_columns;
-        match self {
-            Self::Csv(csv) => {
-                #[cfg(feature = "csv")]
-                {
-                    let file = File::open(csv.path)
-                        .with_context(|| format!("Failed to open {}", csv.path.display()))?;
-                    csv_input::load_window(
-                        file,
-                        csv.headers,
-                        csv.time_column,
-                        columns,
-                        exclude_columns,
-                        window,
-                    )
-                }
-                #[cfg(not(feature = "csv"))]
-                {
-                    let _ = csv;
-                    Err(anyhow::anyhow!(
-                        "CSV support is disabled; enable the `csv` feature"
-                    ))
-                }
-            }
-            Self::Database(database) => Ok(database.load(
-                columns,
-                window.context("Database input requires a timestamp grid")?,
-                query_interval,
-                on_query_success,
-            )?),
+        {
+            let _ = (self, window);
+            Err(crate::series_source::SeriesLoadError::Other(
+                "CSV support is disabled; enable the `csv` feature".into(),
+            ))
         }
     }
 
-    pub fn shares_csv(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::Csv(left), Self::Csv(right)) if left == right)
+    fn is_timestamped(&self) -> bool {
+        self.time_column.is_some()
     }
 }
 
@@ -258,6 +243,15 @@ impl SeriesSpec {
             .or(options.time_column.as_deref())
     }
 
+    /// Whether this spec resolves to the given default CSV file and therefore
+    /// shares its columns with a default-CSV target selection.
+    pub fn shares_default_csv(&self, default_csv: Option<&Path>) -> bool {
+        !self.external
+            && default_csv.is_some_and(|path| {
+                self.connection.is_none() && self.csv.as_deref().is_none_or(|csv| csv == path)
+            })
+    }
+
     pub fn positional_csv_time_column(&self, path: &Path) -> Option<&str> {
         if self.connection.is_none() && self.csv.as_deref().is_none_or(|csv| csv == path) {
             self.time_column.as_deref()
@@ -266,48 +260,81 @@ impl SeriesSpec {
         }
     }
 
-    pub fn source<'a>(
-        &'a self,
-        default_csv: Option<&Source<'a>>,
-        options: &'a SourceOptions,
-        config: Option<&'a ConfigFile>,
-    ) -> Result<Source<'a>> {
+    /// Binds an external series from the pre-registered data sources by name.
+    ///
+    /// The bound source defines all lookup details; the spec therefore accepts
+    /// only pipeline-side settings (aggregation, fill rules).
+    pub(crate) fn bind_external(
+        &self,
+        name: &str,
+        sources: &crate::series_source::SeriesSourceMap,
+    ) -> Result<std::sync::Arc<dyn crate::series_source::SeriesSource>> {
+        ensure!(
+            self.csv.is_none()
+                && self.headers.is_none()
+                && self.connection.is_none()
+                && self.table.is_none()
+                && self.time_column.is_none()
+                && self.value_column.is_none()
+                && self.filters.is_empty()
+                && self.query_interval.is_none(),
+            "External series do not accept source options; the bound data source defines them"
+        );
+        sources
+            .get(name)
+            .cloned()
+            .with_context(|| format!("External series {name:?} has no entry in the data sources"))
+    }
+
+    pub(crate) fn bind(
+        &self,
+        default_csv: Option<&CsvSource>,
+        options: &SourceOptions,
+        config: Option<&ConfigFile>,
+    ) -> Result<std::sync::Arc<dyn crate::series_source::SeriesSource>> {
         let value_column = self.effective_value_column(options)?;
         ensure!(
             self.csv.is_none() || self.connection.is_none(),
             "csv and connection are mutually exclusive"
         );
-        let target_csv = match default_csv {
-            Some(Source::Csv(csv)) => Some(*csv),
-            _ => None,
-        };
-        let source = if self.csv.is_some() || (self.connection.is_none() && target_csv.is_some()) {
+        let target_csv = default_csv;
+        if self.csv.is_some() || (self.connection.is_none() && target_csv.is_some()) {
             ensure!(
                 self.table.is_none() && self.filters.is_empty(),
                 "CSV sources do not accept table or filters"
+            );
+            ensure!(
+                self.query_interval.is_none(),
+                "CSV sources do not accept query_interval"
             );
             let inherited =
                 target_csv.filter(|csv| self.csv.as_deref().is_none_or(|path| path == csv.path));
             let path = self
                 .csv
                 .as_deref()
-                .or(inherited.map(|csv| csv.path))
+                .or(inherited.as_ref().map(|csv| csv.path.as_path()))
                 .context("Missing CSV file")?;
             ensure!(!path.as_os_str().is_empty(), "csv cannot be empty");
+            let inherited_time_column = inherited.as_ref().and_then(|csv| csv.time_column.clone());
             let time_column = self
                 .effective_time_column(options)
-                .or(inherited.and_then(|csv| csv.time_column));
+                .map(str::to_owned)
+                .or(inherited_time_column);
             ensure!(
-                time_column.is_none_or(|column| !column.trim().is_empty()),
+                time_column
+                    .as_deref()
+                    .is_none_or(|column| !column.trim().is_empty()),
                 "time_column cannot be empty"
             );
-            Source::Csv(CsvSource {
-                path,
+            Ok(std::sync::Arc::new(CsvSource {
+                path: path.to_path_buf(),
                 headers: self
                     .headers
-                    .unwrap_or_else(|| inherited.is_some_and(|csv| csv.headers)),
+                    .unwrap_or_else(|| inherited.as_ref().is_some_and(|csv| csv.headers)),
                 time_column,
-            })
+                value_columns: vec![value_column.to_owned()],
+                exclude_columns: Vec::new(),
+            }))
         } else {
             ensure!(
                 self.headers.is_none(),
@@ -330,7 +357,12 @@ impl SeriesSpec {
                 "time_column cannot be empty"
             );
             let value_columns = [value_column.to_owned()];
-            Source::Database(DatabaseSource::new(
+            let query_interval = self
+                .query_interval
+                .as_deref()
+                .map(parse_query_interval)
+                .transpose()?;
+            Ok(std::sync::Arc::new(DatabaseSource::new(
                 config.context("Database series require --config")?,
                 connection,
                 table,
@@ -340,16 +372,17 @@ impl SeriesSpec {
                     .iter()
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect(),
-            )?)
-        };
-
-        Ok(source)
+                query_interval,
+            )?))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SeriesSpec, SourceOptions, parse_series_arg};
+    use chrono::Duration;
+
+    use super::{CsvSource, SeriesSpec, SourceOptions, parse_query_interval, parse_series_arg};
 
     fn source_options(time_column: Option<&str>, value_column: Option<&str>) -> SourceOptions {
         SourceOptions {
@@ -360,7 +393,6 @@ mod tests {
             from: None,
             to: None,
             step: None,
-            query_interval: None,
             fill: None,
             max_fill_gap: None,
         }
@@ -401,5 +433,29 @@ mod tests {
                 .to_string(),
             "A series requires value_column or --value-column"
         );
+    }
+
+    #[test]
+    fn rejects_query_interval_for_csv_and_invalid_durations() {
+        let options = source_options(Some("time"), Some("value"));
+        let spec: SeriesSpec = toml::from_str("query_interval = '90s'").unwrap();
+        let default_csv = CsvSource {
+            path: "values.csv".into(),
+            headers: true,
+            time_column: Some("time".into()),
+            value_columns: Vec::new(),
+            exclude_columns: Vec::new(),
+        };
+
+        let error = spec
+            .bind(Some(&default_csv), &options, None)
+            .expect_err("binding a CSV series with query_interval must fail")
+            .to_string();
+        assert_eq!(error, "CSV sources do not accept query_interval");
+
+        for value in ["0s", "2", "3weeks", "18446744073709551615d"] {
+            assert!(parse_query_interval(value).is_err());
+        }
+        assert_eq!(parse_query_interval("90s").unwrap(), Duration::seconds(90));
     }
 }

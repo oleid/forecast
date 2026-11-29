@@ -1,8 +1,6 @@
-use std::io;
 #[cfg(feature = "influx3")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
 #[cfg(feature = "postgres")]
@@ -44,21 +42,8 @@ pub enum DatabaseError {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     },
-    #[error("Failed to write database query progress")]
-    Progress(#[from] io::Error),
     #[error("Database returned invalid or unexpected query data")]
     InvalidResponse,
-}
-
-#[derive(Clone, Debug)]
-/// Timing and bounds of a successfully loaded database window.
-pub struct QueryWindowSuccess {
-    /// Inclusive lower bound of the query window.
-    pub from: DateTime<Utc>,
-    /// Exclusive upper bound of the query window.
-    pub to: DateTime<Utc>,
-    /// Time spent executing and loading the query.
-    pub elapsed: std::time::Duration,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +71,23 @@ pub struct ConfigFile {
     influx_token: Option<String>,
 }
 
+// Manual impls redact tokens so a stray `{:?}` can never leak credentials.
+impl std::fmt::Debug for ConfigFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("ConfigFile");
+        debug
+            .field("connections", &self.connections)
+            .field("series", &self.series)
+            .field("covariates", &self.covariates);
+        #[cfg(feature = "influx3")]
+        debug
+            .field("influx_url", &self.influx_url)
+            .field("influx_db", &self.influx_db)
+            .field("influx_token", &self.influx_token.as_ref().map(|_| "<redacted>"));
+        debug.finish()
+    }
+}
+
 #[derive(Deserialize)]
 struct ConnectionConfig {
     name: String,
@@ -97,13 +99,42 @@ struct ConnectionConfig {
     token: Option<String>,
 }
 
-struct Connection<'a> {
+impl std::fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("ConnectionConfig");
+        debug
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field("url", &self.url);
+        #[cfg(feature = "influx3")]
+        debug
+            .field("database", &self.database)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"));
+        debug.finish()
+    }
+}
+
+struct Connection {
     provider: Provider,
-    url: &'a str,
+    url: String,
     #[cfg(feature = "influx3")]
-    database: &'a str,
+    database: String,
     #[cfg(feature = "influx3")]
     token: Option<String>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("Connection");
+        debug
+            .field("provider", &self.provider)
+            .field("url", &self.url);
+        #[cfg(feature = "influx3")]
+        debug.field("database", &self.database);
+        #[cfg(feature = "influx3")]
+        debug.field("token", &self.token.as_ref().map(|_| "<redacted>"));
+        debug.finish()
+    }
 }
 
 struct QuerySpec<'a> {
@@ -118,21 +149,37 @@ struct Observation {
     values: Vec<Option<f32>>,
 }
 
-pub struct DatabaseSource<'a> {
-    connection: Connection<'a>,
-    table: &'a str,
-    time_column: &'a str,
+pub(crate) struct DatabaseSource {
+    connection: Connection,
+    table: String,
+    time_column: String,
+    value_columns: Vec<String>,
     filters: Vec<(String, String)>,
+    query_interval: Option<Duration>,
 }
 
-impl<'a> DatabaseSource<'a> {
+impl std::fmt::Debug for DatabaseSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseSource")
+            .field("connection", &self.connection)
+            .field("table", &self.table)
+            .field("time_column", &self.time_column)
+            .field("value_columns", &self.value_columns)
+            .field("filters", &self.filters)
+            .field("query_interval", &self.query_interval)
+            .finish()
+    }
+}
+
+impl DatabaseSource {
     pub fn new(
-        config: &'a ConfigFile,
+        config: &ConfigFile,
         connection: &str,
-        table: &'a str,
-        time_column: &'a str,
+        table: &str,
+        time_column: &str,
         columns: &[String],
         filters: Vec<(String, String)>,
+        query_interval: Option<Duration>,
     ) -> Result<Self, DatabaseError> {
         for identifier in [table, time_column]
             .into_iter()
@@ -143,23 +190,19 @@ impl<'a> DatabaseSource<'a> {
         }
         Ok(Self {
             connection: resolve_connection(config, connection)?,
-            table,
-            time_column,
+            table: table.to_owned(),
+            time_column: time_column.to_owned(),
+            value_columns: columns.to_vec(),
             filters,
+            query_interval,
         })
     }
 
-    pub fn load(
-        self,
-        columns: &[String],
-        window: TimeWindow,
-        query_interval: Option<Duration>,
-        on_query_success: &mut impl FnMut(QueryWindowSuccess) -> io::Result<()>,
-    ) -> Result<Vec<RawSeries>, DatabaseError> {
+    pub fn load_window(&self, window: TimeWindow) -> Result<Vec<RawSeries>, DatabaseError> {
         let spec = QuerySpec {
-            table: self.table,
-            time_column: self.time_column,
-            value_columns: columns,
+            table: &self.table,
+            time_column: &self.time_column,
+            value_columns: &self.value_columns,
             filters: &self.filters,
         };
         let observations = match self.connection.provider {
@@ -171,28 +214,44 @@ impl<'a> DatabaseSource<'a> {
                 let agent = ureq::Agent::new();
                 query_in_windows(
                     window,
-                    query_interval,
+                    self.query_interval,
                     Duration::nanoseconds(1),
-                    on_query_success,
                     |from, to| query_influx(&agent, &self.connection, &spec, from, to),
                 )
             }
             #[cfg(feature = "postgres")]
             Provider::TimescaleDb => {
-                let mut client = connect_timescale(self.connection.url)?;
+                let mut client = connect_timescale(&self.connection.url)?;
                 let statement = client
                     .prepare(&build_timescale_query(&spec)?)
                     .map_err(|_| DatabaseError::Request)?;
                 query_in_windows(
                     window,
-                    query_interval,
+                    self.query_interval,
                     Duration::microseconds(1),
-                    on_query_success,
                     |from, to| query_timescale(&mut client, &statement, &spec, from, to),
                 )
             }
         }?;
-        Ok(observations_to_series(columns, observations))
+        Ok(observations_to_series(&self.value_columns, observations))
+    }
+}
+
+impl crate::series_source::SeriesSource for DatabaseSource {
+    fn load(
+        &self,
+        window: crate::series_source::LoadWindow,
+    ) -> std::result::Result<Vec<RawSeries>, crate::series_source::SeriesLoadError> {
+        let crate::series_source::LoadWindow::Window(window) = window else {
+            return Err(crate::series_source::SeriesLoadError::Other(
+                "Database input requires a timestamp grid".into(),
+            ));
+        };
+        Ok(self.load_window(window)?)
+    }
+
+    fn is_timestamped(&self) -> bool {
+        true
     }
 }
 
@@ -200,27 +259,16 @@ fn query_in_windows(
     (mut from, to): TimeWindow,
     query_interval: Option<Duration>,
     precision: Duration,
-    mut on_query_success: impl FnMut(QueryWindowSuccess) -> io::Result<()>,
     mut query: impl FnMut(DateTime<Utc>, DateTime<Utc>) -> Result<Vec<Observation>, DatabaseError>,
 ) -> Result<Vec<Observation>, DatabaseError> {
     let total = to - from;
     let mut width = query_interval.map_or(total, |interval| interval.min(total));
-    let mut reported_width = None;
     let mut observations = Vec::new();
     while from < to {
         let duration = width.min(to - from);
         let end = from + duration;
-        let started = Instant::now();
         match query(from, end) {
             Ok(rows) => {
-                if duration == width && reported_width != Some(width) {
-                    on_query_success(QueryWindowSuccess {
-                        from,
-                        to: end,
-                        elapsed: started.elapsed(),
-                    })?;
-                    reported_width = Some(width);
-                }
                 observations.extend(rows);
                 from = end;
             }
@@ -263,10 +311,7 @@ pub fn load_config(path: &Path) -> Result<ConfigFile, DatabaseError> {
     toml::from_str(&contents).map_err(|_| DatabaseError::ParseConfig(path.into()))
 }
 
-fn resolve_connection<'a>(
-    config: &'a ConfigFile,
-    name: &str,
-) -> Result<Connection<'a>, DatabaseError> {
+fn resolve_connection(config: &ConfigFile, name: &str) -> Result<Connection, DatabaseError> {
     #[cfg(feature = "influx3")]
     {
         resolve_connection_with_env(config, name, |variable| std::env::var(variable).ok())
@@ -277,11 +322,11 @@ fn resolve_connection<'a>(
     }
 }
 
-fn resolve_connection_with_env<'a>(
-    config: &'a ConfigFile,
+fn resolve_connection_with_env(
+    config: &ConfigFile,
     name: &str,
     #[cfg(feature = "influx3")] mut environment: impl FnMut(&str) -> Option<String>,
-) -> Result<Connection<'a>, DatabaseError> {
+) -> Result<Connection, DatabaseError> {
     if let Some(connection) = config.connections.iter().find(|item| item.name == name) {
         let provider = match connection.provider.to_ascii_lowercase().as_str() {
             #[cfg(feature = "influx3")]
@@ -298,7 +343,7 @@ fn resolve_connection_with_env<'a>(
             return Err(DatabaseError::UnsupportedProvider(connection.name.clone()));
         }
         #[cfg(feature = "influx3")]
-        let database = connection.database.as_deref().unwrap_or_default();
+        let database = connection.database.clone().unwrap_or_default();
         if connection.url.trim().is_empty() {
             return Err(DatabaseError::IncompleteConnection);
         }
@@ -308,7 +353,7 @@ fn resolve_connection_with_env<'a>(
         }
         return Ok(Connection {
             provider,
-            url: &connection.url,
+            url: connection.url.clone(),
             #[cfg(feature = "influx3")]
             database,
             #[cfg(feature = "influx3")]
@@ -323,22 +368,21 @@ fn resolve_connection_with_env<'a>(
     }
 
     #[cfg(feature = "influx3")]
-    if name == "influx" {
-        if let (Some(url), Some(database)) =
+    if name == "influx"
+        && let (Some(url), Some(database)) =
             (config.influx_url.as_deref(), config.influx_db.as_deref())
-        {
-            if url.trim().is_empty() || database.trim().is_empty() {
-                return Err(DatabaseError::IncompleteConnection);
-            }
-            return Ok(Connection {
-                provider: Provider::InfluxDb3,
-                url,
-                database,
-                token: resolve_influx_token(config.influx_token.as_deref(), || {
-                    environment("INFLUXDB3_AUTH_TOKEN")
-                }),
-            });
+    {
+        if url.trim().is_empty() || database.trim().is_empty() {
+            return Err(DatabaseError::IncompleteConnection);
         }
+        return Ok(Connection {
+            provider: Provider::InfluxDb3,
+            url: url.to_owned(),
+            database: database.to_owned(),
+            token: resolve_influx_token(config.influx_token.as_deref(), || {
+                environment("INFLUXDB3_AUTH_TOKEN")
+            }),
+        });
     }
     Err(DatabaseError::UnknownConnection(name.to_owned()))
 }
@@ -351,10 +395,10 @@ fn resolve_timescale_config(
     let mut config = url
         .parse::<postgres::Config>()
         .map_err(|_| DatabaseError::Connection)?;
-    if config.get_password().is_none() {
-        if let Some(password) = environment_password() {
-            config.password(password);
-        }
+    if config.get_password().is_none()
+        && let Some(password) = environment_password()
+    {
+        config.password(password);
     }
     Ok(config)
 }
@@ -704,15 +748,18 @@ fn parse_optional_number(value: &str) -> Result<Option<f32>, DatabaseError> {
 
 #[cfg(test)]
 mod tests {
+    use super::DatabaseError;
     #[cfg(all(feature = "influx3", feature = "postgres"))]
     use super::Provider;
     #[cfg(any(feature = "influx3", feature = "postgres"))]
+    use super::QuerySpec;
+    #[cfg(any(feature = "influx3", feature = "postgres"))]
     use super::is_parquet_file_limit;
-    use super::{DatabaseError, QuerySpec, parse_db_timestamp, query_in_windows, quote_identifier};
     #[cfg(feature = "postgres")]
     use super::{SqlState, build_timescale_query, is_timescale_file_limit};
     #[cfg(feature = "influx3")]
     use super::{build_influx_query, parse_influx_csv};
+    use super::{parse_db_timestamp, query_in_windows, quote_identifier};
     use chrono::Duration;
     #[cfg(feature = "influx3")]
     use std::io::{Read, Write};
@@ -853,10 +900,18 @@ table = "measurements"
 filters = {{ entity_id = "pv" }}
 fill = "linear"
 max_hold = "2m"
+
+[covariates.pv_chunked]
+connection = "solar-db"
+table = "measurements"
+filters = {{ entity_id = "pv" }}
+fill = "linear"
+max_hold = "2m"
+query_interval = "90s"
 "#
         ))
         .unwrap();
-        let prepare = |input: Option<&str>, target: &str, covariate: &str, query_interval, mode| {
+        let prepare = |input: Option<&str>, target: &str, covariate: &str, mode| {
             let request = crate::ForecastConfig {
                 input: input.map(std::path::PathBuf::from),
                 horizon: crate::HorizonSpec::Duration(std::time::Duration::from_secs(120)),
@@ -867,6 +922,8 @@ max_hold = "2m"
                 aggregation: crate::Aggregation::TimeWeightedMean,
                 values: vec![crate::parse_series_arg(target).unwrap()],
                 covariates: vec![crate::parse_series_arg(covariate).unwrap()],
+                known_covariates: Vec::new(),
+                data_sources: crate::SeriesSourceMap::new(),
                 source: crate::SourceOptions {
                     config_path: None,
                     connection: None,
@@ -878,7 +935,6 @@ max_hold = "2m"
                         crate::ForecastMode::Live => "2026-01-02T00:01:00Z".into(),
                     }),
                     step: Some("1m".into()),
-                    query_interval,
                     fill: None,
                     max_fill_gap: None,
                 },
@@ -886,28 +942,21 @@ max_hold = "2m"
             crate::prepare_inputs_with_config(&request, Some(&config), mode).unwrap()
         };
         let influx_target = "target={connection='influx',table='measurements',filters={entity_id='kitchen'},fill='linear'}";
-        let database = prepare(
-            None,
-            influx_target,
-            "pv",
-            None,
-            crate::ForecastMode::Backtest,
-        );
+        let database = prepare(None, influx_target, "pv", crate::ForecastMode::Backtest);
         let csv = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../timestral-cli/tests/fixtures/irregular.csv"
         );
-        let csv_inputs = |covariate, query_interval| {
+        let csv_inputs = |covariate| {
             prepare(
                 Some(csv),
                 "target={value_column='target',time_column='time',fill='linear'}",
                 covariate,
-                query_interval,
                 crate::ForecastMode::Backtest,
             )
         };
-        let csv_result = csv_inputs("pv={value_column='pv',fill='linear',max_hold='2m'}", None);
-        let chunked_csv_result = csv_inputs("pv", Some(Duration::seconds(90)));
+        let csv_result = csv_inputs("pv={value_column='pv',fill='linear',max_hold='2m'}");
+        let chunked_csv_result = csv_inputs("pv_chunked");
         for result in [&csv_result, &chunked_csv_result] {
             assert_eq!(database.targets, result.targets);
             assert_eq!(database.past_covariates, result.past_covariates);
@@ -917,7 +966,7 @@ max_hold = "2m"
         assert_eq!(database.targets.values, [5.0]);
         assert_eq!(database.past_covariates.as_ref().unwrap().values, [17.5]);
 
-        let live = prepare(None, influx_target, "pv", None, crate::ForecastMode::Live);
+        let live = prepare(None, influx_target, "pv", crate::ForecastMode::Live);
         assert_eq!(database.targets, live.targets);
         assert_eq!(database.past_covariates, live.past_covariates);
         assert!(live.target_actual.is_empty());
@@ -990,17 +1039,19 @@ max_hold = "2m"
         ))
         .unwrap();
         let columns = ["value".to_owned()];
-        let source =
-            super::DatabaseSource::new(&config, "influx", "sensors", "time", &columns, vec![])
-                .unwrap();
+        let source = super::DatabaseSource::new(
+            &config,
+            "influx",
+            "sensors",
+            "time",
+            &columns,
+            vec![],
+            Some(Duration::hours(1)),
+        )
+        .unwrap();
         let from = parse_db_timestamp("2026-01-02T00:00:00Z").unwrap();
         let error = source
-            .load(
-                &columns,
-                (from, from + Duration::hours(2)),
-                Some(Duration::hours(1)),
-                &mut |_| Ok(()),
-            )
+            .load_window((from, from + Duration::hours(2)))
             .unwrap_err();
         assert!(matches!(error, DatabaseError::HttpStatus(500)));
         assert_eq!(error.to_string(), "Database returned HTTP status 500");
@@ -1014,18 +1065,10 @@ max_hold = "2m"
     fn a_later_file_limit_reduces_the_remaining_query_windows() {
         let start = parse_db_timestamp("2026-01-02T00:00:00Z").unwrap();
         let mut windows = Vec::new();
-        let mut reported = Vec::new();
         let observations = query_in_windows(
             (start, start + Duration::seconds(9)),
             Some(Duration::seconds(4)),
             Duration::microseconds(1),
-            |event| {
-                reported.push((
-                    (event.from - start).num_seconds(),
-                    (event.to - start).num_seconds(),
-                ));
-                Ok(())
-            },
             |from, to| {
                 let offsets = ((from - start).num_seconds(), (to - start).num_seconds());
                 windows.push(offsets);
@@ -1039,7 +1082,6 @@ max_hold = "2m"
         .unwrap();
         assert!(observations.is_empty());
         assert_eq!(windows, [(0, 4), (4, 8), (4, 6), (6, 8), (8, 9)]);
-        assert_eq!(reported, [(0, 4), (4, 6)]);
     }
 
     #[test]
@@ -1051,7 +1093,6 @@ max_hold = "2m"
                 (start, start + precision * 3),
                 None,
                 precision,
-                |_| Ok(()),
                 |from, to| {
                     windows.push((from, to));
                     Err(DatabaseError::QueryFileLimit)
@@ -1328,7 +1369,7 @@ max_hold = "2m"
 
         assert_eq!(connection.url, "not-a-postgres-url");
         assert!(matches!(
-            super::connect_timescale(connection.url),
+            super::connect_timescale(&connection.url),
             Err(DatabaseError::Connection)
         ));
     }
@@ -1354,7 +1395,15 @@ max_hold = "2m"
         let config =
             toml::from_str("influx_url = 'http://localhost'\ninflux_db = 'metrics'").unwrap();
         assert!(matches!(
-            super::DatabaseSource::new(&config, "other", "sensors", "time", &["value".into()], vec![]),
+            super::DatabaseSource::new(
+                &config,
+                "other",
+                "sensors",
+                "time",
+                &["value".into()],
+                vec![],
+                None
+            ),
             Err(DatabaseError::UnknownConnection(name)) if name == "other"
         ));
         assert!(matches!(
@@ -1364,7 +1413,8 @@ max_hold = "2m"
                 "sensors",
                 "time",
                 &["value".into()],
-                vec![("bad.".into(), "x".into())]
+                vec![("bad.".into(), "x".into())],
+                None
             ),
             Err(DatabaseError::InvalidIdentifier(_))
         ));
