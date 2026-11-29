@@ -6,7 +6,9 @@ edition = "2024"
 [features]
 default = ["hub"]
 hub = ["forecast-pipeline/hub"]
-wgpu = ["forecast-pipeline/wgpu"]
+metal = ["forecast-pipeline/metal"]
+vulkan = ["forecast-pipeline/vulkan"]
+cpu = ["forecast-pipeline/cpu"]
 
 [dependencies]
 anyhow = "1"

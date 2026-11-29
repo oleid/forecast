@@ -6,7 +6,25 @@ edition = "2024"
 [features]
 default = ["hub"]
 hub = ["dep:hf-hub"]
+# Known issue: on macOS the WGPU backend can produce diverging forecasts with
+# the official Timestral checkpoints (exploding outer quantiles, negative
+# medians on long contexts) while Flex and the native Metal backend agree
+# exactly. WGPU's auto API selects Metal on macOS, but without CubeCL's
+# native-MSL feature it runs WGSL shaders translated by naga, and that path is
+# the one observed to diverge; only CubeCL's native-MSL `metal` backend (and
+# Flex) is exact. Prefer `metal` on macOS. WGPU/Vulkan output quality on other
+# platforms is untested — validate against the Flex backend when in doubt.
 wgpu = ["burn/wgpu"]
+metal = ["burn/metal"]
+# Note: on macOS, building with the `vulkan` feature (or `--all-features`)
+# requires the Vulkan SDK at build time (SPIR-V shader compilation), e.g.
+# `VULKAN_SDK=/usr/local cargo build --features vulkan`. Runtime use of the
+# `vulkan` backend additionally requires a Vulkan adapter.
+vulkan = ["burn/vulkan"]
+# LLVM-JIT CPU backend (burn-cpu via CubeCL's CPU runtime). Slower to start
+# (JIT compilation) but can outperform Flex on large models; same math as
+# Flex up to floating-point reordering — not bit-identical.
+cpu = ["burn/cpu"]
 
 [dependencies]
 burn = { version = "0.22", features = ["flex"] }

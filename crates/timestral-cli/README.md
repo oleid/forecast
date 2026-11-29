@@ -2,12 +2,14 @@
 
 Command-line inference for the `burn-timestral` library. The CLI accepts CSV input, InfluxDB 3, or TimescaleDB and saves a self-contained interactive HTML backtest plot.
 
+**Build note:** the default build enables the no  `gpu` feature. Enable `vulkan` or `metal` feature depending on your platform. There is also a `cpu` feature feature, which enables an alternative CPU-only backend. It may or may be not faster than the default.
+
 ## CSV
 
 ```sh
 cargo run --package timestral-cli --release -- series.csv 48 --headers --variant 5M
 cargo run --package timestral-cli --release --no-default-features -- series.csv 48 --headers --model-dir /path/to/checkpoint
-cargo run --package timestral-cli --release --features wgpu -- series.csv 48 --backend wgpu --variant 5M
+cargo run --package timestral-cli --release -- series.csv 48 --backend metal --variant 5M
 ```
 
 For a numeric CSV without timestamps, each column is a target series and each row is one time step. Use `--headers` only when the file has a header row; this preserves the existing row-index input behavior. `HORIZON` reserves the final rows for backtesting, so at least one preceding row must remain as context. To select a target column explicitly, use repeatable `--value` with the same series syntax used for database sources. For timestamped CSV, `--time-column` supplies a default time column, while `--value-column` supplies a default for selected series that omit `value_column`. A timestamped file uses the same half-open time window and grid as a database source:
@@ -21,7 +23,7 @@ cargo run --package timestral-cli --release -- series.csv 24 --headers \
 
 Timestamp fields must be RFC 3339 and include a timezone. Select columns by header name, or by 1-based position when the CSV has no header. Empty value fields are treated as missing observations. When `--value` is omitted for CSV, all value columns are targets; selected covariate columns from that same file are excluded from this implicit target list. If neither `--variant` nor `--model-dir` is specified, the CLI loads 209M. A local directory must contain the original `config.json` and `model.safetensors`; its configuration determines the variant.
 
-Without `--backend`, the CLI uses Burn's `Device::default()`: Flex in a standard build, WGPU when built with `--features wgpu`, unless Burn's `BURN_DEVICE` environment variable overrides the default. Use `--backend cpu` to force Flex or `--backend wgpu` to explicitly initialize WGPU.
+Without `--backend`, the CLI uses Burn's `Device::default()`, which prefers any platform GPU backend compiled in. Also, Burn's `BURN_DEVICE` environment variable overrides the default. Use `--backend cpu` to force Flex, `--backend cpu-llvm` (built with `--features cpu`) for the LLVM-JIT CPU backend (burn-cpu via CubeCL; same math as Flex up to floating-point reordering, not bit-identical), `--backend metal` (macOS builds) to run on the best available Metal GPU via CubeCL with native MSL shaders, or `--backend vulkan` (non-macOS builds) to pin WGPU to a Vulkan adapter using SPIR-V — intended for Linux/Windows. Note that on macOS the `vulkan` feature (not enabled by the default build) needs the Vulkan SDK at build time on MacOS (`VULKAN_SDK=/usr/local cargo build --features vulkan`) and a third-party Vulkan driver at runtime (e.g. Mesa KosmicKrisp via `VK_DRIVER_FILES` + `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib`), yet at the time of writing, neither Vulkan driver worked properly on MacOS.
 
 ## Databases
 

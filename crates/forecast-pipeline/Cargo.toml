@@ -7,13 +7,19 @@ edition = "2024"
 default = ["hub"]
 hub = ["burn-timestral/hub"]
 wgpu = ["burn-timestral/wgpu"]
+# These also enable the matching API on `burn` itself, so the
+# `Device::metal`/`Device::vulkan` arms compile whenever the corresponding
+# `ForecastBackend` variant is enabled.
+metal = ["burn-timestral/metal"]
+vulkan = ["burn-timestral/vulkan"]
+# LLVM-JIT CPU backend (burn-cpu via CubeCL's CPU runtime); not to be confused with flex backend.
+cpu = ["burn-timestral/cpu"]
 csv = ["dep:csv"]
 postgres = ["dep:native-tls", "dep:postgres", "dep:postgres-native-tls"]
 influx3 = ["dep:csv", "dep:serde_json", "dep:ureq"]
 
 [dependencies]
 anyhow = "1"
-burn = { version = "0.22", features = ["flex"] }
 burn-timestral = { path = "../burn-timestral", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.9"

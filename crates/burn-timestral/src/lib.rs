@@ -8,6 +8,7 @@ mod model;
 mod network;
 mod scaler;
 
+pub use burn::tensor::{Device, DeviceKind};
 pub use checkpoint::TimestralVariant;
 pub use error::ModelError;
 pub use forecast_core::{ForecastError, ForecastRequest, Forecaster, QuantileForecaster};

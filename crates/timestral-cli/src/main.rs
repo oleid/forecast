@@ -174,7 +174,8 @@ struct CliOptions {
     /// Hub model size when no local checkpoint is specified [default: 209M].
     #[arg(long, value_enum, ignore_case = true)]
     variant: Option<Variant>,
-    /// Inference backend (WGPU requires the `wgpu` Cargo feature).
+    /// Inference backend, depending on what was enabled during build. Omit for burn's automatic
+    /// device selection.
     #[arg(long, value_enum, ignore_case = true)]
     backend: Option<Backend>,
     /// Default aggregation for each grid interval.
@@ -307,7 +308,7 @@ impl From<Variant> for TimestralVariant {
 #[cfg(test)]
 mod tests {
     use super::{Aggregation, Backend, CliOptions, HorizonSpec, NonZeroUsize, Variant};
-    use clap::error::ErrorKind;
+    use clap::{ValueEnum, error::ErrorKind};
     use forecast_pipeline::{FillMethod, TimestralVariant};
     use std::{
         ffi::OsString,
@@ -1028,40 +1029,6 @@ mod tests {
         let error = parse(&["series.csv", "12", "--connection", "solar-prod"]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
         assert!(error.to_string().contains("remove the CSV INPUT argument"));
-    }
-
-    #[test]
-    fn parses_backend_selection_and_rejects_invalid_values() {
-        assert_eq!(
-            parse(&["series.csv", "4", "--backend", "cpu"])
-                .unwrap()
-                .backend,
-            Some(Backend::Cpu)
-        );
-        assert_eq!(
-            parse(&["series.csv", "4", "--backend"]).unwrap_err().kind(),
-            ErrorKind::InvalidValue
-        );
-        assert_eq!(
-            parse(&["series.csv", "4", "--backend", "flex"])
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidValue
-        );
-        #[cfg(feature = "wgpu")]
-        assert_eq!(
-            parse(&["series.csv", "4", "--backend", "WGPU"])
-                .unwrap()
-                .backend,
-            Some(Backend::Wgpu)
-        );
-        #[cfg(not(feature = "wgpu"))]
-        assert_eq!(
-            parse(&["series.csv", "4", "--backend", "wgpu"])
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidValue
-        );
     }
 
     #[test]

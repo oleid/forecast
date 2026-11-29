@@ -21,8 +21,7 @@ mod time_features;
 use std::{collections::HashSet, num::NonZeroUsize, path::PathBuf, time::Duration as StdDuration};
 
 use anyhow::{Context, Result, ensure};
-use burn::tensor::Device;
-use burn_timestral::{ForecastOptions, TimestralForecaster};
+use burn_timestral::{Device, ForecastOptions, TimestralForecaster};
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use series::{RasterOptions, RasterizedData};
@@ -63,9 +62,28 @@ impl HorizonSpec {
 pub enum ForecastBackend {
     /// CPU inference using the Flex backend.
     Cpu,
+    #[cfg(feature = "cpu")]
+    /// CPU inference using the LLVM-JIT backend (burn-cpu via CubeCL's CPU
+    /// runtime); requires the `cpu` Cargo feature.
+    CpuLlvm,
     #[cfg(feature = "wgpu")]
-    /// GPU inference using WGPU.
+    /// GPU inference using WGPU (auto graphics API).
     Wgpu,
+    #[cfg(feature = "metal")]
+    /// GPU inference using Metal via CubeCL (native MSL; intended for Apple
+    /// platforms, uses the best available Metal device).
+    Metal,
+    #[cfg(feature = "vulkan")]
+    /// GPU inference using Vulkan via WGPU (SPIR-V; uses the best available Vulkan
+    /// device; panics at runtime if no Vulkan adapter is present).
+    ///
+    /// Note for macOS users: a third-party Vulkan driver there (e.g. Mesa's
+    /// KosmicKrisp via `VK_DRIVER_FILES` +
+    /// `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib`) is rejected by wgpu-hal
+    /// because it lacks `VK_KHR_portability_subset` (required on Apple), and
+    /// cubecl needs `VK_KHR_cooperative_matrix` for its matmuls — use the
+    /// `metal` backend on macOS instead.
+    Vulkan,
 }
 
 /// Input and inference settings for one end-to-end forecast run.
@@ -186,10 +204,21 @@ pub fn forecast_prepared(config: ForecastConfig, inputs: PreparedInputs) -> Resu
     let device = match config.backend {
         None => Device::default(),
         Some(ForecastBackend::Cpu) => Device::flex(),
+        #[cfg(feature = "cpu")]
+        Some(ForecastBackend::CpuLlvm) => Device::cpu(),
         #[cfg(feature = "wgpu")]
         Some(ForecastBackend::Wgpu) => Device::wgpu_options()
             .init()
             .context("Failed to initialize the WGPU backend")?,
+        #[cfg(feature = "metal")]
+        // DefaultDevice picks the best available Metal GPU; IntegratedGpu(0)
+        // would panic on Macs that only have a discrete GPU.
+        Some(ForecastBackend::Metal) => Device::metal(burn_timestral::DeviceKind::DefaultDevice),
+        #[cfg(feature = "vulkan")]
+        // DefaultDevice picks the best available Vulkan device; the backend is
+        // pinned to Vulkan (SPIR-V), so initialization fails if no Vulkan
+        // adapter is present rather than silently falling back.
+        Some(ForecastBackend::Vulkan) => Device::vulkan(burn_timestral::DeviceKind::DefaultDevice),
     };
     let forecaster = TimestralForecaster::load(
         config.variant.unwrap_or_default(),
