@@ -18,7 +18,12 @@ mod series_config;
 mod series_source;
 mod time_features;
 
-use std::{collections::HashSet, num::NonZeroUsize, path::PathBuf, time::Duration as StdDuration};
+use std::{
+    collections::HashSet,
+    num::NonZeroUsize,
+    path::PathBuf,
+    time::{Duration as StdDuration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use burn_timestral::{Device, ForecastOptions, TimestralForecaster};
@@ -117,6 +122,50 @@ pub struct ForecastConfig {
     pub source: SourceOptions,
 }
 
+/// Wall-clock time spent in each pipeline stage.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StageTimings {
+    /// Loading raw observations from all bound data sources.
+    pub fetch: StdDuration,
+    /// The remainder of data preparation: spec resolution, grid setup,
+    /// rasterization, aggregation, gap filling, and covariate joins (i.e. the
+    /// wall-clock time of preparation excluding `fetch`).
+    pub prepare: StdDuration,
+    /// Model loading and inference.
+    pub forecast: StdDuration,
+}
+
+impl StageTimings {
+    /// Sum of all recorded stage durations.
+    pub fn total(&self) -> StdDuration {
+        self.fetch + self.prepare + self.forecast
+    }
+
+    /// Stage names and durations in pipeline order.
+    pub fn stages(&self) -> [(&'static str, StdDuration); 3] {
+        [
+            ("fetch", self.fetch),
+            ("prepare", self.prepare),
+            ("forecast", self.forecast),
+        ]
+    }
+}
+
+/// Milliseconds as `f64`, for `tracing` event fields.
+fn ms(duration: StdDuration) -> f64 {
+    duration.as_secs_f64() * 1e3
+}
+
+/// Runs `f`, accumulating its wall-clock duration into `slot`.
+///
+/// On error the elapsed time is discarded and the error propagates unchanged.
+fn timed<T>(slot: &mut StdDuration, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    let result = f()?;
+    *slot += started.elapsed();
+    Ok(result)
+}
+
 /// Model inputs and diagnostics returned by data preparation.
 #[derive(Debug)]
 pub struct PreparedInputs {
@@ -143,6 +192,8 @@ pub struct PreparedInputs {
     pub warnings: Vec<String>,
     /// Requested and effective end times when a backtest window was shortened.
     pub adjusted_window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// Wall-clock time spent fetching and preparing data.
+    pub timings: StageTimings,
 }
 
 /// Model forecast together with its prepared inputs and diagnostics.
@@ -152,9 +203,13 @@ pub struct ForecastOutput {
     pub inputs: PreparedInputs,
     /// Model predictions for the forecast horizon.
     pub forecast: Forecast,
+    /// Wall-clock time of every pipeline stage, including inference.
+    pub timings: StageTimings,
 }
 
 /// Runs a backtest, holding out the last horizon steps as observed actuals.
+///
+/// Stage durations are recorded in [`ForecastOutput::timings`].
 pub fn forecast(config: ForecastConfig) -> Result<ForecastOutput> {
     let inputs = prepare_inputs(&config)?;
     forecast_prepared(config, inputs)
@@ -163,6 +218,7 @@ pub fn forecast(config: ForecastConfig) -> Result<ForecastOutput> {
 /// Forecasts from timestamped history without loading observations in the forecast horizon.
 /// `config.source.to` is the exclusive end of history and the first forecast timestamp.
 /// `config.horizon` determines the length of the forecast grid independently of the history.
+/// Stage durations are recorded in [`ForecastOutput::timings`].
 pub fn forecast_live(config: ForecastConfig) -> Result<ForecastOutput> {
     let inputs = prepare_for_mode(&config, ForecastMode::Live)?;
     forecast_prepared(config, inputs)
@@ -175,7 +231,28 @@ pub fn prepare_inputs(config: &ForecastConfig) -> Result<PreparedInputs> {
 
 /// Runs inference for previously prepared inputs without reloading source data.
 /// Only the model directory, variant, and backend are read from `config`.
+///
+/// The wall-clock duration of model loading plus inference is recorded in
+/// [`ForecastOutput::timings::forecast`] (the other stages come from
+/// [`PreparedInputs::timings`]) and emitted as a `tracing` event.
 pub fn forecast_prepared(config: ForecastConfig, inputs: PreparedInputs) -> Result<ForecastOutput> {
+    let mut timings = inputs.timings;
+    let forecast = timed(&mut timings.forecast, || run_inference(&config, &inputs))?;
+    tracing::info!(
+        fetch_ms = ms(timings.fetch),
+        prepare_ms = ms(timings.prepare),
+        forecast_ms = ms(timings.forecast),
+        "pipeline stages finished"
+    );
+    Ok(ForecastOutput {
+        inputs,
+        forecast,
+        timings,
+    })
+}
+
+/// Builds the model and runs one forecast pass for the prepared inputs.
+fn run_inference(config: &ForecastConfig, inputs: &PreparedInputs) -> Result<Forecast> {
     let has_missing_targets = inputs.targets.values.iter().any(|value| !value.is_finite());
     let mut forecast_options = ForecastOptions::default();
     let has_past_covariates = inputs.past_covariates.is_some();
@@ -233,8 +310,7 @@ pub fn forecast_prepared(config: ForecastConfig, inputs: PreparedInputs) -> Resu
         inputs.horizon_steps,
         forecast_options.as_ref(),
     )?;
-
-    Ok(ForecastOutput { inputs, forecast })
+    Ok(forecast)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -472,15 +548,28 @@ fn prepare_inputs_with_config(
             ));
         }
     }
+    let mut timings = StageTimings::default();
     let mut target_raw = Vec::new();
     for (selection, source) in target_sources {
-        let (raw, raster) = load_series(&source, selection, grid.as_ref(), config)?;
+        let (raw, raster) = timed(&mut timings.fetch, || {
+            load_series(&source, selection, grid.as_ref(), config)
+        })?;
         target_raw.push((
             selection.and_then(|(_, spec)| spec.configured()),
             raw,
             raster,
         ));
     }
+    tracing::info!(
+        fetch_ms = ms(timings.fetch),
+        series = target_raw.len(),
+        "stage fetch finished"
+    );
+    // Preparation starts after the target loads; covariate loads inside the
+    // prepare phase are counted as fetch, so subtract them again below to keep
+    // the three stages disjoint (fetch + prepare + forecast = wall-clock).
+    let prepare_started = Instant::now();
+    let fetch_at_prepare_start = timings.fetch;
     let (context_grid, actual_grid) = match grids {
         Some(grids) => grids,
         None => {
@@ -527,7 +616,9 @@ fn prepare_inputs_with_config(
     };
     let mut past_by_name: Vec<(&str, usize, Vec<f32>)> = Vec::new();
     for (selection, source) in covariates {
-        let (raw, raster) = load_series(&source, selection, Some(&context_grid), config)?;
+        let (raw, raster) = timed(&mut timings.fetch, || {
+            load_series(&source, selection, Some(&context_grid), config)
+        })?;
         let spec = selection.and_then(|(_, spec)| spec.configured());
         let prepared = prepare_context(
             &raw,
@@ -555,7 +646,9 @@ fn prepare_inputs_with_config(
     };
     for (selection, source) in known_sources {
         let (name, _) = selection.expect("known covariates are always named selections");
-        let (raw, raster) = load_series(&source, selection, Some(&actual_grid), config)?;
+        let (raw, raster) = timed(&mut timings.fetch, || {
+            load_series(&source, selection, Some(&actual_grid), config)
+        })?;
         let spec = selection.and_then(|(_, spec)| spec.configured());
         let prepared = prepare_context(
             &raw,
@@ -599,6 +692,16 @@ fn prepare_inputs_with_config(
         known.num_variates += past_channels;
     }
 
+    timings.prepare = prepare_started
+        .elapsed()
+        .saturating_sub(timings.fetch - fetch_at_prepare_start);
+    tracing::info!(
+        fetch_ms = ms(timings.fetch),
+        prepare_ms = ms(timings.prepare),
+        targets = target_names.len(),
+        "stage prepare finished"
+    );
+
     Ok(PreparedInputs {
         targets,
         past_covariates: (past.num_variates > 0).then_some(past),
@@ -611,6 +714,7 @@ fn prepare_inputs_with_config(
         horizon_steps: horizon,
         warnings,
         adjusted_window,
+        timings,
     })
 }
 
@@ -750,6 +854,41 @@ mod tests {
 
     fn prepare_live_inputs(config: &ForecastConfig) -> Result<PreparedInputs> {
         prepare_for_mode(config, ForecastMode::Live)
+    }
+
+    #[test]
+    fn stage_timings_report_all_stages_and_a_consistent_total() {
+        let timings = StageTimings {
+            fetch: StdDuration::from_millis(10),
+            prepare: StdDuration::from_millis(20),
+            forecast: StdDuration::from_millis(30),
+        };
+        assert_eq!(
+            timings.stages().map(|(name, _)| name),
+            ["fetch", "prepare", "forecast"]
+        );
+        assert_eq!(timings.total(), StdDuration::from_millis(60));
+        assert_eq!(
+            StageTimings::default(),
+            StageTimings {
+                fetch: StdDuration::ZERO,
+                prepare: StdDuration::ZERO,
+                forecast: StdDuration::ZERO,
+            }
+        );
+    }
+
+    #[test]
+    fn prepared_inputs_carry_fetch_and_prepare_timings() {
+        let inputs = prepare_live_inputs(&config()).unwrap();
+        // No inference ran yet, so forecast is still zero and the total is
+        // exactly fetch + prepare; a real CSV load must have taken measurable time.
+        assert_eq!(
+            inputs.timings.total(),
+            inputs.timings.fetch + inputs.timings.prepare
+        );
+        assert!(inputs.timings.fetch > StdDuration::ZERO);
+        assert!(inputs.timings.prepare > StdDuration::ZERO);
     }
 
     #[test]

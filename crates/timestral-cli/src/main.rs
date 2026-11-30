@@ -15,9 +15,26 @@ use std::{
 };
 
 fn main() -> Result<()> {
+    init_tracing();
     let options =
         CliOptions::try_parse_args(std::env::args_os()).unwrap_or_else(|error| error.exit());
     run(options)
+}
+
+/// Installs a stderr subscriber controlled by `RUST_LOG`.
+///
+/// Without `RUST_LOG` the subscriber stays silent (`off`), so a normal run only
+/// shows the CLI's own `INFO:` lines, including the stage-timing summary. The
+/// pipeline emits one `tracing` event per stage (fetch, prepare, forecast), so
+/// `RUST_LOG=forecast_pipeline=info` (or `debug`/`trace` for burn internals)
+/// brings them back on demand.
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("off"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .init();
 }
 
 fn run(options: CliOptions) -> Result<()> {
@@ -35,6 +52,7 @@ fn run(options: CliOptions) -> Result<()> {
         inputs.horizon_steps
     )?;
     let output = pipeline::forecast_prepared(config, inputs)?;
+    log_stage_timings(&output.timings, &mut io::stderr().lock())?;
 
     plot::write_html(
         &options.out_plot,
@@ -109,6 +127,22 @@ fn log_prepared_inputs(inputs: &PreparedInputs, stderr: &mut impl Write) -> io::
         writeln!(stderr, "WARN: {warning}")?;
     }
     Ok(())
+}
+
+/// Prints one line per pipeline stage plus a total, e.g.
+/// `INFO: Stage timings: fetch 12.3 ms, prepare 4.1 ms, forecast 812.0 ms (total 828.4 ms)`.
+fn log_stage_timings(timings: &pipeline::StageTimings, stderr: &mut impl Write) -> io::Result<()> {
+    let stages = timings
+        .stages()
+        .iter()
+        .map(|(name, duration)| format!("{name} {:.1} ms", duration.as_secs_f64() * 1e3))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(
+        stderr,
+        "INFO: Stage timings: {stages} (total {:.1} ms)",
+        timings.total().as_secs_f64() * 1e3
+    )
 }
 
 #[cfg(test)]

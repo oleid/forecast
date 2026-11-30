@@ -3301,6 +3301,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "tracing",
  "ureq 2.12.1",
 ]
 
@@ -7669,6 +7670,7 @@ dependencies = [
  "forecast-pipeline",
  "plotly",
  "serde_json",
+ "tracing-subscriber",
 ]
 
 [[package]]

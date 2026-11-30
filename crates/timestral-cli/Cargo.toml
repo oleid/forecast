@@ -21,3 +21,4 @@ forecast-pipeline = {
 }
 plotly = { version = "0.14", features = ["plotly_embed_js"] }
 serde_json = "1.0"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
