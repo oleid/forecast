@@ -1,0 +1,5 @@
+# Optimize all builds (including dependencies) for the CPU of this machine.
+# Keep in sync with `[profile.release]` in the workspace Cargo.toml, which
+# enables fat LTO for release builds.
+[build]
+rustflags = ["-C", "target-cpu=native"]

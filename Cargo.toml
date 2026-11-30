@@ -6,3 +6,10 @@ members = [
   "crates/timestral-cli"
 ]
 resolver = "3"
+
+# Release builds are optimized for the local machine (see `.cargo/config.toml`
+# for `target-cpu=native`) and linked with fat LTO across all crates.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
