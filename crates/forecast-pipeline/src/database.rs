@@ -722,7 +722,10 @@ fn parse_db_timestamp(value: &str) -> Result<DateTime<Utc>, DatabaseError> {
     if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
         return Ok(timestamp.with_timezone(&Utc));
     }
-    for format in ["%Y-%m-%d %H:%M:%S%.f%:z", "%Y-%m-%d %H:%M:%S%.f%z"] {
+    // `%#z` accepts the offsets Postgres prints for timestamptz (`+00`,
+    // `-07`) as well as `+0000`, `+00:00`, and `Z`; the fixed space separator
+    // matches the `CAST(time AS TEXT)` output of the TimescaleDB query.
+    for format in ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%dT%H:%M:%S%.f%#z"] {
         if let Ok(timestamp) = DateTime::parse_from_str(value, format) {
             return Ok(timestamp.with_timezone(&Utc));
         }
@@ -1220,6 +1223,39 @@ query_interval = "90s"
             quote_identifier("schema."),
             Err(DatabaseError::InvalidIdentifier(_))
         ));
+    }
+
+    #[test]
+    fn parses_postgres_timestamptz_output() {
+        // Postgres prints timestamptz offsets without a colon (`+00`, `-07`);
+        // RFC 3339 requires `+00:00`, so these need the `%#z` fallback.
+        for (input, expected) in [
+            (
+                "2025-10-30 13:34:29.034+00",
+                "2025-10-30T13:34:29.034+00:00",
+            ),
+            // Offsets are converted to UTC: 13:34 at -07:00 is 20:34 UTC.
+            (
+                "2025-10-30 13:34:29.034-07",
+                "2025-10-30T20:34:29.034+00:00",
+            ),
+            ("2025-10-30 13:34:29+0530", "2025-10-30T08:04:29+00:00"),
+            (
+                "2025-10-30 13:34:29.034+00:00",
+                "2025-10-30T13:34:29.034+00:00",
+            ),
+            (
+                "2025-10-30T13:34:29.034+00",
+                "2025-10-30T13:34:29.034+00:00",
+            ),
+            // Naive timestamps are read as UTC, as before.
+            ("2025-10-30 13:34:29.034", "2025-10-30T13:34:29.034+00:00"),
+            // RFC 3339 (InfluxDB 3 CSV) stays on the fast path.
+            ("2026-01-02T03:04:05Z", "2026-01-02T03:04:05+00:00"),
+        ] {
+            assert_eq!(parse_db_timestamp(input).unwrap().to_rfc3339(), expected);
+        }
+        assert!(parse_db_timestamp("not a timestamp").is_err());
     }
 
     #[test]
