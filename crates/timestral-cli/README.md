@@ -27,15 +27,7 @@ Without `--backend`, the CLI uses Burn's `Device::default()`, which prefers any 
 
 ## Databases
 
-Database credentials can be supplied in a TOML file or through the environment fallbacks below, not as command-line arguments. Keep the TOML file private because it can contain access tokens or passwords. The original Influx settings are supported directly:
-
-```toml
-influx_url = "http://localhost:8181"
-influx_db = "homeassistant"
-influx_token = "replace-with-a-private-token"
-```
-
-For multiple connections, use named entries. Both providers can appear in the same file:
+Database credentials are never stored in the TOML file or passed as command-line arguments. Each connection names the environment variable to read the credential from, and the variable must be set (and non-empty) in the process environment before starting the CLI. Connections are defined as named entries; both providers can appear in the same file:
 
 ```toml
 [[connections]]
@@ -43,17 +35,20 @@ name = "influx"
 provider = "influxdb3"
 url = "http://localhost:8181"
 database = "homeassistant"
-token = "replace-with-a-private-token"
+token_env = "SOLAR_INFLUX_TOKEN"     # name of the env var holding the token
 
 [[connections]]
 name = "timescale"
 provider = "timescaledb"
-url = "postgresql://user:password@localhost:5432/homeassistant"
+url = "postgresql://user@localhost:5432/homeassistant"   # no password in the URL
+password_env = "TIMESCALE_PASSWORD"   # name of the env var holding the password
 ```
 
-`--connection <name>` supplies the default connection for database series. Each series can set its own `connection` instead. With the legacy `influx_url` / `influx_db` settings, the connection name is `influx`. A TimescaleDB connection uses a PostgreSQL connection URL. The CLI does not write database data; it issues `SELECT` queries and sets the TimescaleDB session time zone to UTC for consistent timestamp handling.
+Connection URLs must be real URLs with the provider's scheme (`http`/`https` for InfluxDB 3, `postgres`/`postgresql` for TimescaleDB); libpq key-value strings (`host=... password=...`) are not accepted, and no connection may embed a password in its URL (neither `user:password@host` userinfo nor a `?password=...` query parameter) — for either provider.
 
-For InfluxDB 3, `INFLUXDB3_AUTH_TOKEN` is used when the selected TOML connection has no token; a configured TOML token takes precedence. For TimescaleDB, `PGPASSWORD` supplies the password only when the PostgreSQL URL has no password. PostgreSQL uses password-based connection authentication here, not an HTTP bearer-token header; the environment variable must be set in the process environment before starting the CLI.
+`--connection <name>` supplies the default connection for database series. Each series can set its own `connection` instead. A TimescaleDB connection must use a `postgres://`/`postgresql://` URL without a password (libpq key-value strings like `host=... password=...` are not accepted); embedding a password in the URL — userinfo `user:password@host` or `?password=...` query parameter — is rejected. The CLI does not write database data; it issues `SELECT` queries and sets the TimescaleDB session time zone to UTC for consistent timestamp handling.
+
+For InfluxDB 3, the token is read from the environment variable named by `token_env` and sent as an `Authorization: Bearer` header. For TimescaleDB, the password is read from the environment variable named by `password_env` and used for password-based connection authentication (not an HTTP bearer-token header). `token_env` / `password_env` are required for their respective provider and must not be set on a connection of the other provider; unknown or legacy fields such as `token` are rejected. Environment values are used verbatim (no trimming); a variable that is unset or empty is an error, so a whitespace-only value is sent as-is and will usually fail authentication at the database.
 
 For database input, pass only a positive horizon as a positional argument; do not pass a `db` marker or CSV path. The horizon accepts either a positive number of grid steps or a duration: with `--step 1h`, `96` and `96h` are equivalent; with `--step 15m`, `72h` is 288 steps. A duration must be an exact multiple of `--step` and is supported for database and timestamped CSV sources. For CSV without timestamps, continue to use a step count because each row is one step. The horizon is reserved from the end of the selected window, so at least one earlier step must remain for model context. Timestamps must be RFC 3339 and include a timezone (`Z` means UTC). When a config path starts with `~`, leave the tilde unquoted or use `"$HOME/..."`; quoting `~` prevents the shell from expanding it.
 

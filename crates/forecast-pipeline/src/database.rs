@@ -19,6 +19,8 @@ pub enum DatabaseError {
         #[source]
         source: std::io::Error,
     },
+    // Deliberately no `#[source]`: toml's error display echoes the offending
+    // line, which could contain a cleartext credential from a rejected field.
     #[error("Invalid TOML database configuration {0}")]
     ParseConfig(PathBuf),
     #[error("No database connection named {0:?} exists in the configuration")]
@@ -27,6 +29,40 @@ pub enum DatabaseError {
     UnsupportedProvider(String),
     #[error("Database URL or database name is missing from the selected connection")]
     IncompleteConnection,
+    #[error(
+        "Connection {connection:?} is missing the required `{field}` field naming the \
+         environment variable that holds the credential"
+    )]
+    MissingCredentialField {
+        connection: String,
+        field: &'static str,
+    },
+    #[error(
+        "Environment variable {variable:?} required by connection {connection:?} is not set or empty"
+    )]
+    MissingCredential {
+        connection: String,
+        variable: String,
+    },
+    #[error(
+        "Connection {connection:?} must not embed a password in its URL; \
+         set `{field}` instead"
+    )]
+    PasswordInUrl {
+        connection: String,
+        field: &'static str,
+    },
+    #[error("Connection {connection:?} must use a URL with scheme {expected}")]
+    InvalidConnectionUrl {
+        connection: String,
+        expected: String,
+    },
+    #[error("Connection {connection:?} is a {provider} connection and must not set `{field}`")]
+    WrongProviderCredentialField {
+        connection: String,
+        provider: &'static str,
+        field: &'static str,
+    },
     #[error("Invalid SQL identifier: {0:?}")]
     InvalidIdentifier(String),
     #[error("Database connection failed")]
@@ -56,6 +92,7 @@ enum Provider {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigFile {
     #[serde(default)]
     connections: Vec<ConnectionConfig>,
@@ -63,35 +100,23 @@ pub struct ConfigFile {
     pub series: std::collections::BTreeMap<String, SeriesSpec>,
     #[serde(default)]
     pub covariates: std::collections::BTreeMap<String, SeriesSpec>,
-    #[cfg(feature = "influx3")]
-    influx_url: Option<String>,
-    #[cfg(feature = "influx3")]
-    influx_db: Option<String>,
-    #[cfg(feature = "influx3")]
-    influx_token: Option<String>,
 }
 
-// Manual impls redact tokens so a stray `{:?}` can never leak credentials.
 impl std::fmt::Debug for ConfigFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut debug = f.debug_struct("ConfigFile");
-        debug
+        f.debug_struct("ConfigFile")
             .field("connections", &self.connections)
             .field("series", &self.series)
-            .field("covariates", &self.covariates);
-        #[cfg(feature = "influx3")]
-        debug
-            .field("influx_url", &self.influx_url)
-            .field("influx_db", &self.influx_db)
-            .field(
-                "influx_token",
-                &self.influx_token.as_ref().map(|_| "<redacted>"),
-            );
-        debug.finish()
+            .field("covariates", &self.covariates)
+            .finish()
     }
 }
 
+/// A named database connection. Credentials are never stored here; each
+/// provider names the environment variable to read them from
+/// (`token_env` / `password_env`), and the URL must not embed a password.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConnectionConfig {
     name: String,
     provider: String,
@@ -99,7 +124,9 @@ struct ConnectionConfig {
     #[cfg(feature = "influx3")]
     database: Option<String>,
     #[cfg(feature = "influx3")]
-    token: Option<String>,
+    token_env: Option<String>,
+    #[cfg(feature = "postgres")]
+    password_env: Option<String>,
 }
 
 impl std::fmt::Debug for ConnectionConfig {
@@ -108,11 +135,13 @@ impl std::fmt::Debug for ConnectionConfig {
         debug
             .field("name", &self.name)
             .field("provider", &self.provider)
-            .field("url", &self.url);
+            .field("url", &redact_url_password(&self.url));
         #[cfg(feature = "influx3")]
         debug
             .field("database", &self.database)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"));
+            .field("token_env", &self.token_env);
+        #[cfg(feature = "postgres")]
+        debug.field("password_env", &self.password_env);
         debug.finish()
     }
 }
@@ -123,20 +152,200 @@ struct Connection {
     #[cfg(feature = "influx3")]
     database: String,
     #[cfg(feature = "influx3")]
-    token: Option<String>,
+    token: String,
+    #[cfg(feature = "postgres")]
+    password: Option<String>,
 }
 
+// Manual impl redacts the resolved credential so a stray `{:?}` can never
+// leak it. The URL is likewise scrubbed of any password component.
 impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("Connection");
         debug
             .field("provider", &self.provider)
-            .field("url", &self.url);
+            .field("url", &redact_url_password(&self.url));
         #[cfg(feature = "influx3")]
-        debug.field("database", &self.database);
-        #[cfg(feature = "influx3")]
-        debug.field("token", &self.token.as_ref().map(|_| "<redacted>"));
+        debug
+            .field("database", &self.database)
+            .field("token", &"<redacted>");
+        #[cfg(feature = "postgres")]
+        debug.field("password", &self.password.as_ref().map(|_| "<redacted>"));
         debug.finish()
+    }
+}
+
+/// Splits a `scheme://...` connection URL into its scheme and the remainder.
+/// Returns `None` for strings without a scheme (e.g. libpq key-value form).
+/// Splits a `scheme://...` connection URL into its scheme and the remainder.
+/// Returns `None` for strings without a scheme (e.g. libpq key-value form).
+fn split_scheme(url: &str) -> Option<(&str, &str)> {
+    url.split_once("://")
+}
+
+/// Splits the part after `scheme://` into userinfo, host-and-path, and query
+/// the same way `postgres::Config` does: the userinfo ends at the FIRST
+/// `@`, and the query starts at the first `?` after that (a `?` inside the
+/// userinfo belongs to the password, not to the query).
+fn split_authority(rest: &str) -> (&str, &str, Option<&str>) {
+    match rest.split_once('@') {
+        Some((userinfo, after_at)) => match after_at.split_once('?') {
+            Some((host_path, query)) => (userinfo, host_path, Some(query)),
+            None => (userinfo, after_at, None),
+        },
+        None => match rest.split_once('?') {
+            Some((host_path, query)) => ("", host_path, Some(query)),
+            None => ("", rest, None),
+        },
+    }
+}
+
+/// Percent-decodes a URL component (`%XX` sequences). Invalid escapes are
+/// left as-is; this is only used to recognize the `password` key, so a
+/// conservative decode is sufficient.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+            out.push(u8::from_str_radix(hex, 16).unwrap());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether a decoded query parameter key names the password
+/// (`password`, case-insensitive, after percent-decoding).
+fn is_password_query_key(key: &str) -> bool {
+    percent_decode(key).trim().eq_ignore_ascii_case("password")
+}
+
+/// Whether the userinfo (`user:password`) contains a password, i.e. a `:`
+/// after percent-decoding (tokio-postgres decodes the userinfo before
+/// splitting on `:`).
+fn userinfo_has_password(userinfo: &str) -> bool {
+    percent_decode(userinfo).contains(':')
+}
+
+/// Masks the password component of a connection URL so debug output never
+/// leaks it: the `user:password@host` userinfo and `?password=...` query
+/// parameters (key matched after percent-decoding, like `postgres::Config`).
+/// URLs without a password are returned unchanged. Strings without a scheme
+/// (e.g. a libpq key-value string, which is rejected for TimescaleDB
+/// connections) still get any `password=...` token masked so a
+/// misconfigured value cannot leak through debug output.
+fn redact_url_password(url: &str) -> String {
+    let Some((scheme, rest)) = split_scheme(url) else {
+        return redact_key_value_password_tokens(url);
+    };
+    // Scheme present: structured URL redaction below.
+    let (userinfo, host_path, query) = split_authority(rest);
+    let authority = if rest.contains('@') {
+        if userinfo_has_password(userinfo) {
+            let user = userinfo.split(':').next().unwrap_or("");
+            format!("{user}:<redacted>@{host_path}")
+        } else {
+            format!("{userinfo}@{host_path}")
+        }
+    } else {
+        host_path.to_owned()
+    };
+    let mut result = format!("{scheme}://{authority}");
+    if let Some(query) = query {
+        let params = query
+            .split('&')
+            .map(|param| match param.split_once('=') {
+                Some((key, _)) if is_password_query_key(key) => format!("{key}=<redacted>"),
+                _ => param.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        result.push('?');
+        result.push_str(&params);
+    }
+    result
+}
+
+/// Debug safety net for scheme-less strings (libpq key-value form), which
+/// are rejected as connection URLs but can still appear in a misconfigured
+/// entry before validation runs: everything from the first `password` token
+/// onward is masked, since quoted or whitespace-separated values would
+/// otherwise leak.
+fn redact_key_value_password_tokens(input: &str) -> String {
+    let mut tokens = input.split_whitespace().peekable();
+    let mut result = String::new();
+    for token in tokens.by_ref() {
+        let lower = token.to_ascii_lowercase();
+        if lower == "password" || lower.starts_with("password=") {
+            if !result.is_empty() {
+                result.push(' ');
+            }
+            result.push_str("password=<redacted>");
+            return result;
+        }
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(token);
+    }
+    result
+}
+
+/// Whether a connection URL embeds a password, either in the userinfo
+/// (`user:password@host`) or as a `?password=...` query parameter (key
+/// percent-decoded, like `postgres::Config` does for its own URL parsing).
+/// Checked independently of whether the URL parses, so even malformed URLs
+/// cannot slip a password through.
+fn url_embeds_password(url: &str) -> bool {
+    let Some((_, rest)) = split_scheme(url) else {
+        return false;
+    };
+    let (userinfo, _, query) = split_authority(rest);
+    if rest.contains('@') && userinfo_has_password(userinfo) {
+        return true;
+    }
+    query.is_some_and(|query| {
+        query.split('&').any(|param| {
+            param
+                .split_once('=')
+                .is_some_and(|(key, _)| is_password_query_key(key))
+        })
+    })
+}
+
+/// Validates a connection URL: it must use one of the provider's allowed
+/// schemes (`postgres`/`postgresql` for TimescaleDB, `http`/`https` for
+/// InfluxDB 3). Scheme-less strings (e.g. libpq key-value form) are
+/// rejected because their syntax is error-prone to screen for embedded
+/// passwords.
+fn validate_connection_url(
+    name: &str,
+    url: &str,
+    allowed_schemes: &[&str],
+) -> Result<(), DatabaseError> {
+    let expected = allowed_schemes.join(" or ");
+    match split_scheme(url) {
+        Some((scheme, _))
+            if allowed_schemes
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s)) =>
+        {
+            Ok(())
+        }
+        _ => Err(DatabaseError::InvalidConnectionUrl {
+            connection: name.to_owned(),
+            expected,
+        }),
     }
 }
 
@@ -224,7 +433,7 @@ impl DatabaseSource {
             }
             #[cfg(feature = "postgres")]
             Provider::TimescaleDb => {
-                let mut client = connect_timescale(&self.connection.url)?;
+                let mut client = connect_timescale(&self.connection)?;
                 let statement = client
                     .prepare(&build_timescale_query(&spec)?)
                     .map_err(|_| DatabaseError::Request)?;
@@ -315,105 +524,156 @@ pub fn load_config(path: &Path) -> Result<ConfigFile, DatabaseError> {
 }
 
 fn resolve_connection(config: &ConfigFile, name: &str) -> Result<Connection, DatabaseError> {
-    #[cfg(feature = "influx3")]
-    {
-        resolve_connection_with_env(config, name, |variable| std::env::var(variable).ok())
-    }
-    #[cfg(not(feature = "influx3"))]
-    {
-        resolve_connection_with_env(config, name)
-    }
+    resolve_connection_with_env(config, name, &mut |variable| std::env::var(variable).ok())
 }
 
 fn resolve_connection_with_env(
     config: &ConfigFile,
     name: &str,
-    #[cfg(feature = "influx3")] mut environment: impl FnMut(&str) -> Option<String>,
+    environment: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<Connection, DatabaseError> {
-    if let Some(connection) = config.connections.iter().find(|item| item.name == name) {
-        let provider = match connection.provider.to_ascii_lowercase().as_str() {
-            #[cfg(feature = "influx3")]
-            "influxdb3" | "influx" => Provider::InfluxDb3,
-            #[cfg(not(feature = "influx3"))]
-            "influxdb3" | "influx" => Provider::Unsupported,
-            #[cfg(feature = "postgres")]
-            "timescaledb" | "timescale" | "postgres" | "postgresql" => Provider::TimescaleDb,
-            #[cfg(not(feature = "postgres"))]
-            "timescaledb" | "timescale" | "postgres" | "postgresql" => Provider::Unsupported,
-            _ => Provider::Unsupported,
-        };
-        if provider == Provider::Unsupported {
-            return Err(DatabaseError::UnsupportedProvider(connection.name.clone()));
-        }
+    let Some(connection) = config.connections.iter().find(|item| item.name == name) else {
+        return Err(DatabaseError::UnknownConnection(name.to_owned()));
+    };
+    let provider = match connection.provider.to_ascii_lowercase().as_str() {
         #[cfg(feature = "influx3")]
-        let database = connection.database.clone().unwrap_or_default();
-        if connection.url.trim().is_empty() {
-            return Err(DatabaseError::IncompleteConnection);
-        }
-        #[cfg(feature = "influx3")]
-        if provider == Provider::InfluxDb3 && database.trim().is_empty() {
-            return Err(DatabaseError::IncompleteConnection);
-        }
-        return Ok(Connection {
-            provider,
-            url: connection.url.clone(),
-            #[cfg(feature = "influx3")]
-            database,
-            #[cfg(feature = "influx3")]
-            token: if provider == Provider::InfluxDb3 {
-                resolve_influx_token(connection.token.as_deref(), || {
-                    environment("INFLUXDB3_AUTH_TOKEN")
-                })
-            } else {
-                None
-            },
-        });
+        "influxdb3" | "influx" => Provider::InfluxDb3,
+        #[cfg(not(feature = "influx3"))]
+        "influxdb3" | "influx" => Provider::Unsupported,
+        #[cfg(feature = "postgres")]
+        "timescaledb" | "timescale" | "postgres" | "postgresql" => Provider::TimescaleDb,
+        #[cfg(not(feature = "postgres"))]
+        "timescaledb" | "timescale" | "postgres" | "postgresql" => Provider::Unsupported,
+        _ => Provider::Unsupported,
+    };
+    if provider == Provider::Unsupported {
+        return Err(DatabaseError::UnsupportedProvider(connection.name.clone()));
     }
-
+    if connection.url.trim().is_empty() {
+        return Err(DatabaseError::IncompleteConnection);
+    }
     #[cfg(feature = "influx3")]
-    if name == "influx"
-        && let (Some(url), Some(database)) =
-            (config.influx_url.as_deref(), config.influx_db.as_deref())
+    let database = connection.database.clone().unwrap_or_default();
+    #[cfg(feature = "influx3")]
+    if provider == Provider::InfluxDb3 && database.trim().is_empty() {
+        return Err(DatabaseError::IncompleteConnection);
+    }
+    #[cfg(all(feature = "influx3", feature = "postgres"))]
+    if provider == Provider::InfluxDb3
+        && connection
+            .password_env
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
     {
-        if url.trim().is_empty() || database.trim().is_empty() {
-            return Err(DatabaseError::IncompleteConnection);
-        }
-        return Ok(Connection {
-            provider: Provider::InfluxDb3,
-            url: url.to_owned(),
-            database: database.to_owned(),
-            token: resolve_influx_token(config.influx_token.as_deref(), || {
-                environment("INFLUXDB3_AUTH_TOKEN")
-            }),
+        return Err(DatabaseError::WrongProviderCredentialField {
+            connection: connection.name.clone(),
+            provider: "influxdb3",
+            field: "password_env",
         });
     }
-    Err(DatabaseError::UnknownConnection(name.to_owned()))
+    #[cfg(all(feature = "influx3", feature = "postgres"))]
+    if provider == Provider::TimescaleDb
+        && connection
+            .token_env
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err(DatabaseError::WrongProviderCredentialField {
+            connection: connection.name.clone(),
+            provider: "timescaledb",
+            field: "token_env",
+        });
+    }
+    // URL policy for every provider: only real URLs with an allowed scheme,
+    // and never a password embedded in the URL — credentials come from the
+    // environment variable named by the provider's `*_env` field.
+    // Unsupported providers are rejected above, so these arms are only
+    // reachable with a database feature enabled; the fallbacks keep the
+    // no-feature build compiling.
+    let (allowed_schemes, credential_field): (&[&str], &str) = match provider {
+        #[cfg(feature = "influx3")]
+        Provider::InfluxDb3 => (&["http", "https"], "token_env"),
+        #[cfg(feature = "postgres")]
+        Provider::TimescaleDb => (&["postgres", "postgresql"], "password_env"),
+        #[allow(unreachable_patterns)]
+        _ => (&[], "token_env"),
+    };
+    validate_connection_url(&connection.name, &connection.url, allowed_schemes)?;
+    if url_embeds_password(&connection.url) {
+        return Err(DatabaseError::PasswordInUrl {
+            connection: connection.name.clone(),
+            field: credential_field,
+        });
+    }
+    #[cfg(feature = "influx3")]
+    let token = if provider == Provider::InfluxDb3 {
+        read_credential(
+            &connection.name,
+            connection.token_env.as_deref(),
+            "token_env",
+            environment,
+        )?
+    } else {
+        String::new()
+    };
+    #[cfg(feature = "postgres")]
+    let password = if provider == Provider::TimescaleDb {
+        Some(read_credential(
+            &connection.name,
+            connection.password_env.as_deref(),
+            "password_env",
+            environment,
+        )?)
+    } else {
+        None
+    };
+    Ok(Connection {
+        provider,
+        url: connection.url.clone(),
+        #[cfg(feature = "influx3")]
+        database,
+        #[cfg(feature = "influx3")]
+        token,
+        #[cfg(feature = "postgres")]
+        password,
+    })
+}
+
+/// Reads a credential from the environment variable named by the config
+/// field. The field is required and the variable must be set and non-empty.
+fn read_credential(
+    connection: &str,
+    variable: Option<&str>,
+    field: &'static str,
+    environment: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<String, DatabaseError> {
+    let Some(variable) = variable.filter(|variable| !variable.trim().is_empty()) else {
+        return Err(DatabaseError::MissingCredentialField {
+            connection: connection.to_owned(),
+            field,
+        });
+    };
+    match environment(variable) {
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => Err(DatabaseError::MissingCredential {
+            connection: connection.to_owned(),
+            variable: variable.to_owned(),
+        }),
+    }
 }
 
 #[cfg(feature = "postgres")]
 fn resolve_timescale_config(
     url: &str,
-    environment_password: impl FnOnce() -> Option<String>,
+    password: Option<String>,
 ) -> Result<postgres::Config, DatabaseError> {
     let mut config = url
         .parse::<postgres::Config>()
         .map_err(|_| DatabaseError::Connection)?;
-    if config.get_password().is_none()
-        && let Some(password) = environment_password()
-    {
+    if let Some(password) = password {
         config.password(password);
     }
     Ok(config)
-}
-
-#[cfg(feature = "influx3")]
-fn resolve_influx_token(
-    configured_token: Option<&str>,
-    environment_token: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    configured_token
-        .map(str::to_owned)
-        .or_else(environment_token)
 }
 
 fn quote_identifier(identifier: &str) -> Result<String, DatabaseError> {
@@ -518,9 +778,7 @@ fn query_influx(
     let mut request = agent
         .post(&endpoint)
         .set("Content-Type", "application/json");
-    if let Some(token) = connection.token.as_deref() {
-        request = request.set("Authorization", &format!("Bearer {token}"));
-    }
+    request = request.set("Authorization", &format!("Bearer {}", connection.token));
     let response = match request.send_json(body) {
         Ok(response) => response,
         Err(ureq::Error::Status(status, response)) => {
@@ -617,8 +875,8 @@ fn parse_influx_csv(body: &str, num_values: usize) -> Result<Vec<Observation>, D
 }
 
 #[cfg(feature = "postgres")]
-fn connect_timescale(url: &str) -> Result<postgres::Client, DatabaseError> {
-    let config = resolve_timescale_config(url, || std::env::var("PGPASSWORD").ok())?;
+fn connect_timescale(connection: &Connection) -> Result<postgres::Client, DatabaseError> {
+    let config = resolve_timescale_config(&connection.url, connection.password.clone())?;
     let tls = native_tls::TlsConnector::new().map_err(|_| DatabaseError::Connection)?;
     let connector = postgres_native_tls::MakeTlsConnector::new(tls);
     let mut client = config
@@ -887,18 +1145,23 @@ mod tests {
             ];
             (targets, covariate, mixed_covariate, live)
         });
+        // SAFETY: this variable name is unique to this test, so parallel tests cannot race on it.
+        unsafe { std::env::set_var("TIMESTRAL_TEST_INFLUX_TOKEN_BUFFERS", "test-token") };
         let config: super::ConfigFile = toml::from_str(&format!(
             r#"
-influx_url = "http://{address}"
-influx_db = "metrics"
-influx_token = "test-token"
+[[connections]]
+name = "influx"
+provider = "influxdb3"
+url = "http://{address}"
+database = "metrics"
+token_env = "TIMESTRAL_TEST_INFLUX_TOKEN_BUFFERS"
 
 [[connections]]
 name = "solar-db"
 provider = "influxdb3"
 url = "http://{address}"
 database = "solar"
-token = "test-token"
+token_env = "TIMESTRAL_TEST_INFLUX_TOKEN_BUFFERS"
 
 [covariates.pv]
 connection = "solar-db"
@@ -1041,8 +1304,10 @@ query_interval = "90s"
         let server = thread::spawn(move || {
             influx_exchange_response(&listener, 500, "Internal error containing test-token")
         });
+        // SAFETY: this variable name is unique to this test, so parallel tests cannot race on it.
+        unsafe { std::env::set_var("TIMESTRAL_TEST_INFLUX_TOKEN_HTTP500", "test-token") };
         let config = toml::from_str(&format!(
-            "influx_url = 'http://{address}'\ninflux_db = 'metrics'\ninflux_token = 'test-token'"
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://{address}'\ndatabase = 'metrics'\ntoken_env = 'TIMESTRAL_TEST_INFLUX_TOKEN_HTTP500'"
         ))
         .unwrap();
         let columns = ["value".to_owned()];
@@ -1278,74 +1543,75 @@ query_interval = "90s"
 
     #[test]
     #[cfg(feature = "influx3")]
-    fn resolves_named_and_legacy_influx_tokens_with_toml_precedence() {
-        let named_with_token: super::ConfigFile = toml::from_str(
-            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ndatabase = 'metrics'\ntoken = 'named-token'",
+    fn resolves_token_from_the_configured_environment_variable() {
+        let config: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ndatabase = 'metrics'\ntoken_env = 'MY_TOKEN_VAR'",
         )
         .unwrap();
-        let named_without_token: super::ConfigFile = toml::from_str(
-            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ndatabase = 'metrics'",
-        )
+        let connection = super::resolve_connection_with_env(&config, "influx", &mut |variable| {
+            assert_eq!(variable, "MY_TOKEN_VAR");
+            Some("environment-token".to_owned())
+        })
         .unwrap();
-        let legacy_with_token: super::ConfigFile = toml::from_str(
-            "influx_url = 'http://localhost'\ninflux_db = 'metrics'\ninflux_token = 'legacy-token'",
-        )
-        .unwrap();
-        let legacy_without_token: super::ConfigFile =
-            toml::from_str("influx_url = 'http://localhost'\ninflux_db = 'metrics'").unwrap();
-
-        assert_eq!(
-            super::resolve_connection_with_env(&named_with_token, "influx", |_| {
-                panic!("environment token should not override TOML")
-            })
-            .unwrap()
-            .token
-            .as_deref(),
-            Some("named-token")
-        );
-        assert_eq!(
-            super::resolve_connection_with_env(&named_without_token, "influx", |_| {
-                Some("environment-token".to_owned())
-            })
-            .unwrap()
-            .token
-            .as_deref(),
-            Some("environment-token")
-        );
-        assert_eq!(
-            super::resolve_connection_with_env(&legacy_with_token, "influx", |_| {
-                panic!("environment token should not override TOML")
-            })
-            .unwrap()
-            .token
-            .as_deref(),
-            Some("legacy-token")
-        );
-        assert_eq!(
-            super::resolve_connection_with_env(&legacy_without_token, "influx", |_| {
-                Some("environment-token".to_owned())
-            })
-            .unwrap()
-            .token
-            .as_deref(),
-            Some("environment-token")
-        );
+        assert_eq!(connection.token, "environment-token");
+        // The resolved credential must never appear in debug output.
+        assert!(!format!("{connection:?}").contains("environment-token"));
     }
 
     #[test]
     #[cfg(feature = "influx3")]
-    fn sends_environment_token_and_omits_authorization_without_a_token() {
+    fn rejects_influx_connection_without_token_env_or_set_variable() {
+        let missing_field: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ndatabase = 'metrics'",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&missing_field, "influx", &mut |_| None),
+            Err(DatabaseError::MissingCredentialField {
+                field: "token_env",
+                ..
+            })
+        ));
+
+        let empty_field: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ndatabase = 'metrics'\ntoken_env = '  '",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&empty_field, "influx", &mut |_| None),
+            Err(DatabaseError::MissingCredentialField {
+                field: "token_env",
+                ..
+            })
+        ));
+
+        let unset_variable: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ndatabase = 'metrics'\ntoken_env = 'UNSET_VAR'",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&unset_variable, "influx", &mut |_| None),
+            Err(DatabaseError::MissingCredential { variable, .. }) if variable == "UNSET_VAR"
+        ));
+        assert!(matches!(
+            super::resolve_connection_with_env(&unset_variable, "influx", &mut |_| {
+                Some(String::new())
+            }),
+            Err(DatabaseError::MissingCredential { variable, .. }) if variable == "UNSET_VAR"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "influx3")]
+    fn sends_token_from_the_named_environment_variable() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let response = "__timestral_time,__timestral_value_0\n";
-            let with_token =
-                influx_exchange_with_auth(&listener, 200, response, Some("environment-token"));
-            let without_token = influx_exchange_with_auth(&listener, 200, response, None);
-            (with_token, without_token)
+            influx_exchange_with_auth(&listener, 200, response, Some("environment-token"))
         });
         let config: super::ConfigFile = toml::from_str(&format!(
-            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://{address}'\ndatabase = 'metrics'"
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://{address}'\ndatabase = 'metrics'\ntoken_env = 'MY_TOKEN_VAR'"
         ))
         .unwrap();
         let columns = ["value".to_owned()];
@@ -1357,83 +1623,245 @@ query_interval = "90s"
             filters: &[],
         };
         let to = from + Duration::minutes(1);
-        let connection = super::resolve_connection_with_env(&config, "influx", |_| {
+        let connection = super::resolve_connection_with_env(&config, "influx", &mut |variable| {
+            assert_eq!(variable, "MY_TOKEN_VAR");
             Some("environment-token".to_owned())
         })
         .unwrap();
         super::query_influx(&ureq::Agent::new(), &connection, &spec, from, to).unwrap();
-        let connection = super::resolve_connection_with_env(&config, "influx", |_| None).unwrap();
-        super::query_influx(&ureq::Agent::new(), &connection, &spec, from, to).unwrap();
-        let (with_token, without_token) = server.join().unwrap();
-        assert_eq!(with_token["db"], "metrics");
-        assert_eq!(without_token["db"], "metrics");
+        let request = server.join().unwrap();
+        assert_eq!(request["db"], "metrics");
     }
 
     #[test]
     #[cfg(feature = "postgres")]
-    fn resolves_timescale_password_from_environment_only_when_url_has_none() {
-        let config = super::resolve_timescale_config("postgresql://user@localhost/metrics", || {
-            Some("environment-password".to_owned())
-        })
-        .unwrap();
-        assert_eq!(
-            config.get_password(),
-            Some(b"environment-password".as_slice())
-        );
-
-        let config = super::resolve_timescale_config(
-            "postgresql://user:url-password@localhost/metrics",
-            || panic!("PGPASSWORD must not override a URL password"),
+    fn resolves_timescale_password_from_the_configured_environment_variable() {
+        let config: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'postgresql://user@localhost/metrics'\npassword_env = 'MY_PASSWORD_VAR'",
         )
         .unwrap();
-        assert_eq!(config.get_password(), Some(b"url-password".as_slice()));
+        let connection =
+            super::resolve_connection_with_env(&config, "timescale", &mut |variable| {
+                assert_eq!(variable, "MY_PASSWORD_VAR");
+                Some("environment-password".to_owned())
+            })
+            .unwrap();
+        assert_eq!(connection.password.as_deref(), Some("environment-password"));
+        assert!(!format!("{connection:?}").contains("environment-password"));
+
+        let resolved =
+            super::resolve_timescale_config(&connection.url, connection.password).unwrap();
+        assert_eq!(
+            resolved.get_password(),
+            Some(b"environment-password".as_slice())
+        );
     }
 
     #[test]
     #[cfg(feature = "postgres")]
-    fn leaves_timescale_password_unset_without_url_or_environment_password() {
-        let config =
-            super::resolve_timescale_config("postgresql://user@localhost/metrics", || None)
-                .unwrap();
-        assert_eq!(config.get_password(), None);
+    fn rejects_timescale_connection_with_missing_or_unset_password_env() {
+        let missing_field: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'postgresql://user@localhost/metrics'",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&missing_field, "timescale", &mut |_| None),
+            Err(DatabaseError::MissingCredentialField {
+                field: "password_env",
+                ..
+            })
+        ));
+
+        let unset_variable: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'postgresql://user@localhost/metrics'\npassword_env = 'UNSET_VAR'",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&unset_variable, "timescale", &mut |_| None),
+            Err(DatabaseError::MissingCredential { variable, .. }) if variable == "UNSET_VAR"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn rejects_timescale_connection_with_empty_password_env_variable() {
+        let config: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'postgresql://user@localhost/metrics'\npassword_env = 'EMPTY_VAR'",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&config, "timescale", &mut |_| Some(String::new())),
+            Err(DatabaseError::MissingCredential { variable, .. }) if variable == "EMPTY_VAR"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn rejects_timescale_connection_with_password_in_url() {
+        let with_password: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'postgresql://user:url-password@localhost/metrics'\npassword_env = 'MY_PASSWORD_VAR'",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&with_password, "timescale", &mut |_| {
+                Some("environment-password".to_owned())
+            }),
+            Err(DatabaseError::PasswordInUrl { connection, .. }) if connection == "timescale"
+        ));
+        // The URL password must not leak through debug output either.
+        let config: super::ConfigFile = with_password;
+        assert!(!format!("{config:?}").contains("url-password"));
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn rejects_url_password_without_user() {
+        let config: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'postgres://:secret@host/db'\npassword_env = 'MY_PASSWORD_VAR'",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&config, "timescale", &mut |_| {
+                Some("environment-password".to_owned())
+            }),
+            Err(DatabaseError::PasswordInUrl { connection, .. }) if connection == "timescale"
+        ));
+        assert!(!format!("{config:?}").contains("secret"));
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn rejects_password_in_url_query_parameter() {
+        for url in [
+            "postgresql://host/db?password=secret",
+            "postgresql://host:5432/db?sslmode=require&password=s3cret",
+            "postgresql://user:pw@host/db?password=other",
+        ] {
+            let config: super::ConfigFile = toml::from_str(&format!(
+                "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = '{url}'\npassword_env = 'MY_PASSWORD_VAR'"
+            ))
+            .unwrap();
+            assert!(
+                matches!(
+                    super::resolve_connection_with_env(&config, "timescale", &mut |_| {
+                        Some("environment-password".to_owned())
+                    }),
+                    Err(DatabaseError::PasswordInUrl { connection, .. }) if connection == "timescale"
+                ),
+                "expected PasswordInUrl for {url}"
+            );
+            let redacted = format!("{config:?}");
+            assert!(!redacted.contains("secret"));
+            assert!(!redacted.contains("s3cret"));
+            assert!(!redacted.contains("other"));
+            assert!(!redacted.contains("pw"));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn rejects_non_url_timescale_connection_strings() {
+        // libpq key-value strings are rejected outright: their syntax is too
+        // error-prone to reliably screen for embedded passwords.
+        for url in [
+            "host=localhost password=secret dbname=metrics",
+            "host=localhost dbname=metrics",
+            "not-a-postgres-url",
+            "postgresql+psycopg://user@host/db",
+        ] {
+            let config: super::ConfigFile = toml::from_str(&format!(
+                "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = '{url}'\npassword_env = 'MY_PASSWORD_VAR'"
+            ))
+            .unwrap();
+            assert!(
+                matches!(
+                    super::resolve_connection_with_env(&config, "timescale", &mut |_| {
+                        Some("environment-password".to_owned())
+                    }),
+                    Err(DatabaseError::InvalidConnectionUrl { connection, .. }) if connection == "timescale"
+                ),
+                "expected InvalidConnectionUrl for {url}"
+            );
+            // Even a key-value string with a password must not leak it via Debug.
+            assert!(!format!("{config:?}").contains("secret"));
+        }
     }
 
     #[test]
     #[cfg(feature = "postgres")]
     fn defers_timescale_url_parsing_until_connection() {
         let config: super::ConfigFile = toml::from_str(
-            "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'not-a-postgres-url'",
+            "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'postgresql://not a url with spaces'\npassword_env = 'MY_PASSWORD_VAR'",
         )
         .unwrap();
-        let connection = super::resolve_connection(&config, "timescale").unwrap();
+        let connection = super::resolve_connection_with_env(&config, "timescale", &mut |_| {
+            Some("environment-password".to_owned())
+        })
+        .unwrap();
 
-        assert_eq!(connection.url, "not-a-postgres-url");
+        // The scheme check passes, but the URL itself is malformed: parsing
+        // is deferred until the connection attempt.
+        assert_eq!(connection.url, "postgresql://not a url with spaces");
         assert!(matches!(
-            super::connect_timescale(&connection.url),
+            super::connect_timescale(&connection),
             Err(DatabaseError::Connection)
         ));
     }
 
     #[test]
     #[cfg(all(feature = "influx3", feature = "postgres"))]
-    fn resolves_legacy_and_named_toml_connections() {
+    fn resolves_named_toml_connections_for_both_providers() {
         let config: super::ConfigFile = toml::from_str(
-            "influx_url = 'http://localhost:8181'\ninflux_db = 'metrics'\ninflux_token = 'token'\n\n[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'postgres://localhost/metrics'\n",
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost:8181'\ndatabase = 'metrics'\ntoken_env = 'INFLUX_TOKEN_VAR'\n\n[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'postgresql://user@localhost/metrics'\npassword_env = 'TIMESCALE_PASSWORD_VAR'\n",
         )
         .unwrap();
-        let influx = super::resolve_connection(&config, "influx").unwrap();
+        let influx = super::resolve_connection_with_env(&config, "influx", &mut |variable| {
+            assert_eq!(variable, "INFLUX_TOKEN_VAR");
+            Some("influx-token".to_owned())
+        })
+        .unwrap();
         assert_eq!(influx.provider, Provider::InfluxDb3);
         assert_eq!(influx.database, "metrics");
-        let timescale = super::resolve_connection(&config, "timescale").unwrap();
+        assert_eq!(influx.token, "influx-token");
+        let timescale = super::resolve_connection_with_env(&config, "timescale", &mut |variable| {
+            assert_eq!(variable, "TIMESCALE_PASSWORD_VAR");
+            Some("timescale-password".to_owned())
+        })
+        .unwrap();
         assert_eq!(timescale.provider, Provider::TimescaleDb);
-        assert_eq!(timescale.url, "postgres://localhost/metrics");
+        assert_eq!(timescale.url, "postgresql://user@localhost/metrics");
+        assert_eq!(timescale.password.as_deref(), Some("timescale-password"));
+    }
+
+    #[test]
+    #[cfg(feature = "influx3")]
+    fn rejects_unknown_fields_and_legacy_token_fields_in_connections() {
+        let legacy_token = toml::from_str::<super::ConfigFile>(
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ndatabase = 'metrics'\ntoken = 'secret'",
+        );
+        assert!(legacy_token.is_err());
+        let legacy_top_level = toml::from_str::<super::ConfigFile>(
+            "influx_url = 'http://localhost'\ninflux_db = 'metrics'\ninflux_token = 'secret'",
+        );
+        assert!(
+            legacy_top_level.is_err(),
+            "legacy top-level influx_* keys are rejected"
+        );
+        let unknown_field = toml::from_str::<super::ConfigFile>(
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ndatabase = 'metrics'\ntoken_env = 'MY_TOKEN_VAR'\npassword = 'secret'",
+        );
+        assert!(unknown_field.is_err());
     }
 
     #[test]
     #[cfg(feature = "influx3")]
     fn database_source_rejects_unknown_connections_and_invalid_filters() {
-        let config =
-            toml::from_str("influx_url = 'http://localhost'\ninflux_db = 'metrics'").unwrap();
+        // SAFETY: this variable name is unique to this test, so parallel tests cannot race on it.
+        unsafe { std::env::set_var("TIMESTRAL_TEST_INFLUX_TOKEN_REJECT", "test-token") };
+        let config = toml::from_str(
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ndatabase = 'metrics'\ntoken_env = 'TIMESTRAL_TEST_INFLUX_TOKEN_REJECT'",
+        )
+        .unwrap();
         assert!(matches!(
             super::DatabaseSource::new(
                 &config,
@@ -1457,6 +1885,238 @@ query_interval = "90s"
                 None
             ),
             Err(DatabaseError::InvalidIdentifier(_))
+        ));
+    }
+
+    #[test]
+    fn redacts_url_passwords_in_all_url_shapes() {
+        assert_eq!(
+            super::redact_url_password("postgresql://user:secret@host:5432/db"),
+            "postgresql://user:<redacted>@host:5432/db"
+        );
+        // Password without user.
+        assert_eq!(
+            super::redact_url_password("postgres://:secret@host/db"),
+            "postgres://:<redacted>@host/db"
+        );
+        // `@` inside the password: the userinfo ends at the FIRST `@` (like
+        // postgres::Config), so `p@ss` is fully masked.
+        assert_eq!(
+            super::redact_url_password("postgres://user:p@ss@host/db"),
+            "postgres://user:<redacted>@ss@host/db"
+        );
+        // `?` inside the password (before the first `@`) is part of the
+        // userinfo, not the query.
+        assert_eq!(
+            super::redact_url_password("postgres://u:p?ss@h/db"),
+            "postgres://u:<redacted>@h/db"
+        );
+        // Percent-encoded `:` in the userinfo still means a password.
+        assert_eq!(
+            super::redact_url_password("postgres://user%3Asecret@host/db"),
+            "postgres://user%3Asecret:<redacted>@host/db"
+        );
+        // Password as URL query parameter, also mixed with other params.
+        assert_eq!(
+            super::redact_url_password("postgresql://host/db?password=secret"),
+            "postgresql://host/db?password=<redacted>"
+        );
+        assert_eq!(
+            super::redact_url_password("postgresql://host/db?sslmode=require&Password=s3cret"),
+            "postgresql://host/db?sslmode=require&Password=<redacted>"
+        );
+        // Percent-encoded query key (`%70` = `p`) is decoded before matching.
+        assert_eq!(
+            super::redact_url_password("postgresql://host/db?%70assword=secret"),
+            "postgresql://host/db?%70assword=<redacted>"
+        );
+        assert_eq!(
+            super::redact_url_password("postgresql://host/db?pass%77ord=secret"),
+            "postgresql://host/db?pass%77ord=<redacted>"
+        );
+        assert_eq!(
+            super::redact_url_password("postgresql://user:secret@host/db?password=other"),
+            "postgresql://user:<redacted>@host/db?password=<redacted>"
+        );
+        // No password: unchanged.
+        assert_eq!(
+            super::redact_url_password("postgresql://user@host/db"),
+            "postgresql://user@host/db"
+        );
+        assert_eq!(
+            super::redact_url_password("postgresql://host/db?sslmode=require"),
+            "postgresql://host/db?sslmode=require"
+        );
+        // Query params that merely contain "password" are not redacted.
+        assert_eq!(
+            super::redact_url_password("postgresql://host/db?passfile=/run/secrets/pg&xpassword=1"),
+            "postgresql://host/db?passfile=/run/secrets/pg&xpassword=1"
+        );
+        // Strings without a scheme (rejected as connection URLs, but still
+        // masked in debug output): everything from the first `password`
+        // token onward is redacted, including quoted values.
+        assert_eq!(
+            super::redact_url_password("localhost:5432"),
+            "localhost:5432"
+        );
+        assert_eq!(
+            super::redact_url_password("host=h password=secret dbname=m"),
+            "host=h password=<redacted>"
+        );
+        assert_eq!(
+            super::redact_url_password("host=h password = 'my secret'"),
+            "host=h password=<redacted>"
+        );
+        // Nothing redacted leaks the secret.
+        for url in [
+            "postgresql://user:secret@host/db",
+            "postgres://:secret@host/db",
+            "postgres://user:p@ss@host/db",
+            "postgres://u:p?ss@h/db",
+            "postgresql://host/db?password=secret",
+            "postgresql://host/db?sslmode=require&password=s3cret",
+            "postgresql://host/db?%70assword=secret",
+            "postgresql://host/db?pass%77ord=s3cret",
+            "host=h password=secret dbname=m",
+            "host=h password='my secret'",
+        ] {
+            let redacted = super::redact_url_password(url);
+            assert!(!redacted.contains("secret"), "leak in: {redacted}");
+            assert!(!redacted.contains("p@ss"), "leak in: {redacted}");
+            assert!(!redacted.contains("p?ss"), "leak in: {redacted}");
+            assert!(!redacted.contains("s3cret"), "leak in: {redacted}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn detects_embedded_passwords_regardless_of_url_parseability() {
+        for url in [
+            "postgresql://user:secret@host/db",
+            "postgres://:secret@host/db",
+            "postgres://user:p@ss@host/db",
+            // `?` inside the password before the first `@`.
+            "postgres://u:p?ss@h/db",
+            // Percent-encoded `:` in the userinfo.
+            "postgres://user%3Asecret@host/db",
+            "postgresql://host/db?password=secret",
+            "postgresql://host:5432/db?sslmode=require&password=s3cret",
+            "postgresql://host/db?PASSWORD=x",
+            // Percent-encoded query keys decode to `password`.
+            "postgresql://host/db?%70assword=secret",
+            "postgresql://host/db?pass%77ord=secret",
+            "postgresql://host/db?%70ass%77ord=x",
+            // Malformed URLs must still be rejected, not waved through.
+            "postgresql://user:secret@host/db trailing-garbage",
+            "postgresql://host/db?password=secret trailing-garbage",
+        ] {
+            assert!(super::url_embeds_password(url), "not detected: {url}");
+        }
+        for url in [
+            "postgresql://user@host:5432/db",
+            "postgresql://host/db",
+            "postgresql://host/db?sslmode=require",
+            "postgresql://host/db?passfile=/run/secrets/pg",
+            "postgresql://host/db?xpassword=1",
+            "postgresql://host/db?pass%20word=1",
+            "host=localhost password=secret",
+            "not-a-postgres-url",
+        ] {
+            assert!(!super::url_embeds_password(url), "false positive: {url}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "influx3")]
+    fn rejects_influx_connection_with_non_http_url_or_embedded_password() {
+        // Only http(s) URLs are accepted for InfluxDB 3.
+        for url in [
+            "localhost:8181",
+            "host=localhost password=secret",
+            "postgres://user@host/db",
+        ] {
+            let config: super::ConfigFile = toml::from_str(&format!(
+                "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = '{url}'\ndatabase = 'metrics'\ntoken_env = 'MY_TOKEN_VAR'"
+            ))
+            .unwrap();
+            assert!(
+                matches!(
+                    super::resolve_connection_with_env(&config, "influx", &mut |_| {
+                        Some("token".to_owned())
+                    }),
+                    Err(DatabaseError::InvalidConnectionUrl { connection, .. }) if connection == "influx"
+                ),
+                "expected InvalidConnectionUrl for {url}"
+            );
+            assert!(!format!("{config:?}").contains("secret"));
+        }
+        // A password in the userinfo of an http URL is rejected, too.
+        let config: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://user:secret@host:8181'\ndatabase = 'metrics'\ntoken_env = 'MY_TOKEN_VAR'",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&config, "influx", &mut |_| {
+                Some("token".to_owned())
+            }),
+            Err(DatabaseError::PasswordInUrl { connection, field: "token_env", .. })
+                if connection == "influx"
+        ));
+        assert!(!format!("{config:?}").contains("secret"));
+    }
+
+    #[test]
+    fn parse_config_error_does_not_echo_config_contents() {
+        let dir = std::env::temp_dir().join(format!(
+            "timestral-parse-config-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[[connections]]\nname = 'x'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ntoken = 'cleartext-secret-token'\n",
+        )
+        .unwrap();
+        let error = super::load_config(&path).unwrap_err();
+        assert!(matches!(error, DatabaseError::ParseConfig(_)));
+        let message = format!("{error}");
+        let chain = format!("{error:?}");
+        assert!(!message.contains("cleartext-secret-token"));
+        assert!(!chain.contains("cleartext-secret-token"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(feature = "influx3", feature = "postgres"))]
+    fn rejects_credential_fields_of_the_other_provider() {
+        let influx_with_password_env: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'influx'\nprovider = 'influxdb3'\nurl = 'http://localhost'\ndatabase = 'metrics'\ntoken_env = 'T'\npassword_env = 'P'",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&influx_with_password_env, "influx", &mut |_| {
+                Some("x".to_owned())
+            }),
+            Err(DatabaseError::WrongProviderCredentialField {
+                field: "password_env",
+                provider: "influxdb3",
+                ..
+            })
+        ));
+        let timescale_with_token_env: super::ConfigFile = toml::from_str(
+            "[[connections]]\nname = 'timescale'\nprovider = 'timescaledb'\nurl = 'postgresql://user@localhost/metrics'\npassword_env = 'P'\ntoken_env = 'T'",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::resolve_connection_with_env(&timescale_with_token_env, "timescale", &mut |_| {
+                Some("x".to_owned())
+            }),
+            Err(DatabaseError::WrongProviderCredentialField {
+                field: "token_env",
+                provider: "timescaledb",
+                ..
+            })
         ));
     }
 }
