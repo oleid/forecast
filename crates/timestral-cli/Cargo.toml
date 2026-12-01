@@ -8,6 +8,7 @@ default = ["hub"]
 hub = ["forecast-pipeline/hub"]
 metal = ["forecast-pipeline/metal"]
 vulkan = ["forecast-pipeline/vulkan"]
+wgpu = ["forecast-pipeline/wgpu"]
 cpu = ["forecast-pipeline/cpu"]
 
 [dependencies]
@@ -19,6 +20,6 @@ forecast-pipeline = {
     default-features = false,
     features = ["csv", "postgres", "influx3"],
 }
-plotly = { version = "0.14", features = ["plotly_embed_js"] }
+plotly = { version = "0.14" }
 serde_json = "1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

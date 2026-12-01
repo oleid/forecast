@@ -898,7 +898,7 @@ mod tests {
             "--connection",
             "timescale",
             "--value",
-            "temperature={table='public.measurements',time_column='recorded_at',value_column='temperature',filters={location='kitchen',floor='2'}}",
+            "temperature={table='public.measurements',time_column='recorded_at',value_column='temperature',filters={location='kitchen',floor=2}}",
             "--from",
             "2026-01-01T00:00:00Z",
             "--to",

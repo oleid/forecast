@@ -80,6 +80,44 @@ fn parse_query_interval(input: &str) -> Result<Duration> {
     Duration::from_std(duration).context("query_interval exceeds the supported duration")
 }
 
+/// A typed filter value for database series. TOML integers, floats, and
+/// booleans keep their type so the query can bind them as native database
+/// values instead of comparing stringified text. Non-finite floats
+/// (`nan`, `inf`) are rejected because they cannot be bound as a JSON
+/// number and would silently match nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilterValue {
+    Text(String),
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+}
+
+impl<'de> Deserialize<'de> for FilterValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Text(String),
+            Integer(i64),
+            Float(f64),
+            Boolean(bool),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Text(value) => Ok(FilterValue::Text(value)),
+            Raw::Integer(value) => Ok(FilterValue::Integer(value)),
+            Raw::Float(value) if value.is_finite() => Ok(FilterValue::Float(value)),
+            Raw::Float(_) => Err(serde::de::Error::custom(
+                "filter float values must be finite (nan/inf are not supported)",
+            )),
+            Raw::Boolean(value) => Ok(FilterValue::Boolean(value)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeriesSpec {
@@ -90,7 +128,7 @@ pub struct SeriesSpec {
     time_column: Option<String>,
     pub value_column: Option<String>,
     #[serde(default)]
-    filters: BTreeMap<String, String>,
+    filters: BTreeMap<String, FilterValue>,
     #[serde(default)]
     pub aggregation: Option<Aggregation>,
     pub max_hold: Option<String>,
@@ -410,7 +448,9 @@ impl SeriesSpec {
 mod tests {
     use chrono::Duration;
 
-    use super::{CsvSource, SeriesSpec, SourceOptions, parse_query_interval, parse_series_arg};
+    use super::{
+        CsvSource, FilterValue, SeriesSpec, SourceOptions, parse_query_interval, parse_series_arg,
+    };
 
     fn source_options(time_column: Option<&str>, value_column: Option<&str>) -> SourceOptions {
         SourceOptions {
@@ -424,6 +464,44 @@ mod tests {
             timezone: None,
             fill: None,
             max_fill_gap: None,
+        }
+    }
+
+    #[test]
+    fn parses_typed_filter_values_from_toml_and_inline_definitions() {
+        let toml = r#"
+            filters = { name = "kitchen", floor = 2, gain = 1.5, active = true }
+        "#;
+        let spec: SeriesSpec = toml::from_str(toml).unwrap();
+        let filters = spec.filters;
+        assert_eq!(filters["name"], FilterValue::Text("kitchen".into()));
+        assert_eq!(filters["floor"], FilterValue::Integer(2));
+        assert_eq!(filters["gain"], FilterValue::Float(1.5));
+        assert_eq!(filters["active"], FilterValue::Boolean(true));
+
+        // Inline CLI definition uses the same parser.
+        let inline =
+            parse_series_arg("x={table='m',filters={floor=2,active=true,name='kitchen',gain=1.5}}")
+                .unwrap()
+                .inline
+                .unwrap();
+        assert_eq!(inline.filters["floor"], FilterValue::Integer(2));
+        assert_eq!(inline.filters["active"], FilterValue::Boolean(true));
+    }
+
+    #[test]
+    fn rejects_non_finite_and_non_scalar_filter_values() {
+        for bad in [
+            "filters = { x = nan }",
+            "filters = { x = inf }",
+            "filters = { x = -inf }",
+            "filters = { x = [1, 2] }",
+            "filters = { x = 1979-05-27 }",
+        ] {
+            assert!(
+                toml::from_str::<SeriesSpec>(bad).is_err(),
+                "expected parse error for {bad}"
+            );
         }
     }
 

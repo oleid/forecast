@@ -4,12 +4,15 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
 #[cfg(feature = "postgres")]
-use postgres::{error::SqlState, types::ToSql};
+use postgres::{
+    error::SqlState,
+    types::{ToSql, Type},
+};
 use serde::Deserialize;
 use thiserror::Error;
 
 use crate::series::{RawObservation, RawSeries, TimePoint, TimeWindow};
-use crate::series_config::SeriesSpec;
+use crate::series_config::{FilterValue, SeriesSpec};
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -69,6 +72,14 @@ pub enum DatabaseError {
     Connection,
     #[error("Database request failed")]
     Request,
+    #[error("Database request failed: {0}")]
+    RequestDetail(String),
+    #[cfg(feature = "postgres")]
+    #[error("Filter for column {column:?} is incompatible with PostgreSQL type {expected}")]
+    FilterType { column: String, expected: Type },
+    #[cfg(feature = "postgres")]
+    #[error("Filter for column {column:?} is out of range for PostgreSQL type {expected}")]
+    FilterOutOfRange { column: String, expected: Type },
     #[error("Database returned HTTP status {0}")]
     HttpStatus(u16),
     #[error("Database query exceeded a file limit")]
@@ -353,7 +364,7 @@ struct QuerySpec<'a> {
     table: &'a str,
     time_column: &'a str,
     value_columns: &'a [String],
-    filters: &'a [(String, String)],
+    filters: &'a [(String, FilterValue)],
 }
 
 struct Observation {
@@ -366,7 +377,7 @@ pub(crate) struct DatabaseSource {
     table: String,
     time_column: String,
     value_columns: Vec<String>,
-    filters: Vec<(String, String)>,
+    filters: Vec<(String, FilterValue)>,
     query_interval: Option<Duration>,
 }
 
@@ -390,7 +401,7 @@ impl DatabaseSource {
         table: &str,
         time_column: &str,
         columns: &[String],
-        filters: Vec<(String, String)>,
+        filters: Vec<(String, FilterValue)>,
         query_interval: Option<Duration>,
     ) -> Result<Self, DatabaseError> {
         for identifier in [table, time_column]
@@ -437,11 +448,12 @@ impl DatabaseSource {
                 let statement = client
                     .prepare(&build_timescale_query(&spec)?)
                     .map_err(|_| DatabaseError::Request)?;
+                let filters = bind_timescale_filters(spec.filters, &statement.params()[2..])?;
                 query_in_windows(
                     window,
                     self.query_interval,
                     Duration::microseconds(1),
-                    |from, to| query_timescale(&mut client, &statement, &spec, from, to),
+                    |from, to| query_timescale(&mut client, &statement, &spec, &filters, from, to),
                 )
             }
         }?;
@@ -734,14 +746,10 @@ fn build_influx_query(spec: &QuerySpec<'_>) -> Result<(String, serde_json::Value
     ];
     let mut parameters = serde_json::Map::new();
     for (index, (column, value)) in spec.filters.iter().enumerate() {
-        clauses.push(format!(
-            "CAST({} AS VARCHAR) = $filter_{index}",
-            quote_identifier(column)?
-        ));
-        parameters.insert(
-            format!("filter_{index}"),
-            serde_json::Value::String(value.clone()),
-        );
+        // Compare against the native type: the parameter is bound as a
+        // typed JSON value, not as stringified text.
+        clauses.push(format!("{} = $filter_{index}", quote_identifier(column)?));
+        parameters.insert(format!("filter_{index}"), filter_value_json(value));
     }
     query.push_str(" WHERE ");
     query.push_str(&clauses.join(" AND "));
@@ -893,10 +901,11 @@ fn query_timescale(
     client: &mut postgres::Client,
     statement: &postgres::Statement,
     spec: &QuerySpec<'_>,
+    filters: &[Box<dyn ToSql + Sync>],
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Vec<Observation>, DatabaseError> {
-    let params = timescale_parameters(&from, &to, spec.filters);
+    let params = timescale_parameters(&from, &to, filters);
     let rows = client.query(statement, &params).map_err(|error| {
         if error.as_db_error().is_some_and(|error| {
             is_timescale_file_limit(error.code(), error.message())
@@ -904,7 +913,10 @@ fn query_timescale(
         }) {
             DatabaseError::QueryFileLimit
         } else {
-            DatabaseError::Request
+            // Include the server message (e.g. "operator does not exist:
+            // integer = text" on a type mismatch); postgres error messages
+            // never contain parameter values.
+            DatabaseError::RequestDetail(error.to_string())
         }
     })?;
     let mut observations = Vec::with_capacity(rows.len());
@@ -939,17 +951,78 @@ fn is_timescale_file_limit(code: &SqlState, message: &str) -> bool {
 }
 
 #[cfg(feature = "postgres")]
+fn bind_timescale_filters(
+    filters: &[(String, FilterValue)],
+    types: &[Type],
+) -> Result<Vec<Box<dyn ToSql + Sync>>, DatabaseError> {
+    filters
+        .iter()
+        .zip(types)
+        .map(|((column, value), kind)| bind_timescale_filter(column, value, kind))
+        .collect()
+}
+
+#[cfg(feature = "postgres")]
+fn bind_timescale_filter(
+    column: &str,
+    value: &FilterValue,
+    kind: &Type,
+) -> Result<Box<dyn ToSql + Sync>, DatabaseError> {
+    let out_of_range = || DatabaseError::FilterOutOfRange {
+        column: column.to_owned(),
+        expected: kind.clone(),
+    };
+    let parameter: Box<dyn ToSql + Sync> = match (value, kind) {
+        (FilterValue::Integer(value), &Type::INT2) => {
+            Box::new(i16::try_from(*value).map_err(|_| out_of_range())?)
+        }
+        (FilterValue::Integer(value), &Type::INT4) => {
+            Box::new(i32::try_from(*value).map_err(|_| out_of_range())?)
+        }
+        (FilterValue::Integer(value), &Type::INT8) => Box::new(*value),
+        (FilterValue::Float(value), &Type::FLOAT4) => {
+            let narrowed = *value as f32;
+            if value.is_finite()
+                && (value.abs() > f64::from(f32::MAX) || (*value != 0.0 && narrowed == 0.0))
+            {
+                return Err(out_of_range());
+            }
+            Box::new(narrowed)
+        }
+        (FilterValue::Float(value), &Type::FLOAT8) => Box::new(*value),
+        (FilterValue::Boolean(value), &Type::BOOL) => Box::new(*value),
+        (FilterValue::Text(value), _) if <String as ToSql>::accepts(kind) => {
+            Box::new(value.clone())
+        }
+        _ => {
+            return Err(DatabaseError::FilterType {
+                column: column.to_owned(),
+                expected: kind.clone(),
+            });
+        }
+    };
+    Ok(parameter)
+}
+
+#[cfg(feature = "influx3")]
+fn filter_value_json(value: &FilterValue) -> serde_json::Value {
+    match value {
+        FilterValue::Text(value) => serde_json::Value::String(value.clone()),
+        FilterValue::Integer(value) => serde_json::Value::Number((*value).into()),
+        FilterValue::Float(value) => serde_json::Number::from_f64(*value)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        FilterValue::Boolean(value) => serde_json::Value::Bool(*value),
+    }
+}
+
+#[cfg(feature = "postgres")]
 fn timescale_parameters<'a>(
     from: &'a DateTime<Utc>,
     to: &'a DateTime<Utc>,
-    filters: &'a [(String, String)],
+    filters: &'a [Box<dyn ToSql + Sync>],
 ) -> Vec<&'a (dyn ToSql + Sync)> {
     let mut params: Vec<&(dyn ToSql + Sync)> = vec![from, to];
-    params.extend(
-        filters
-            .iter()
-            .map(|(_, value)| value as &(dyn ToSql + Sync)),
-    );
+    params.extend(filters.iter().map(Box::as_ref));
     params
 }
 
@@ -961,11 +1034,9 @@ fn build_timescale_query(spec: &QuerySpec<'_>) -> Result<String, DatabaseError> 
         format!("{} < $2", quote_identifier(spec.time_column)?),
     ];
     for (column, _) in spec.filters {
+        // Leave the placeholder uncast so PostgreSQL infers its type from the column.
         let placeholder = clauses.len() + 1;
-        clauses.push(format!(
-            "CAST({} AS TEXT) = ${placeholder}",
-            quote_identifier(column)?
-        ));
+        clauses.push(format!("{} = ${placeholder}", quote_identifier(column)?));
     }
     query.push_str(" WHERE ");
     query.push_str(&clauses.join(" AND "));
@@ -1036,7 +1107,10 @@ mod tests {
     #[cfg(feature = "influx3")]
     fn builds_quoted_sql_and_parameterized_influx_filters() {
         let columns = vec!["temperature".to_owned()];
-        let filters = [("entity_id".to_owned(), "kitchen=west".to_owned())];
+        let filters = [(
+            "entity_id".to_owned(),
+            super::FilterValue::Text("kitchen=west".to_owned()),
+        )];
         let spec = QuerySpec {
             table: "home.measurements",
             time_column: "time",
@@ -1046,17 +1120,139 @@ mod tests {
         let (query, params) = build_influx_query(&spec).unwrap();
 
         assert!(query.contains("FROM \"home\".\"measurements\""));
-        assert!(query.contains("CAST(\"entity_id\" AS VARCHAR) = $filter_0"));
+        assert!(query.contains("\"entity_id\" = $filter_0"));
         assert_eq!(params["filter_0"], "kitchen=west");
         assert!(query.contains("$from"));
         assert!(query.contains("$to"));
     }
 
     #[test]
+    #[cfg(feature = "influx3")]
+    fn binds_typed_influx_filter_values_as_native_json() {
+        let columns = vec!["value".to_owned()];
+        let filters = [
+            (
+                "sensor".to_owned(),
+                super::FilterValue::Text("kitchen".to_owned()),
+            ),
+            ("zone".to_owned(), super::FilterValue::Integer(7)),
+            ("gain".to_owned(), super::FilterValue::Float(1.5)),
+            ("active".to_owned(), super::FilterValue::Boolean(true)),
+        ];
+        let spec = QuerySpec {
+            table: "measurements",
+            time_column: "time",
+            value_columns: &columns,
+            filters: &filters,
+        };
+        let (query, params) = build_influx_query(&spec).unwrap();
+        // No CAST on filter columns; the comparison is typed via the param.
+        assert!(query.contains("\"sensor\" = $filter_0"));
+        assert!(query.contains("\"zone\" = $filter_1"));
+        assert!(query.contains("\"gain\" = $filter_2"));
+        assert!(query.contains("\"active\" = $filter_3"));
+        assert!(!query.contains("CAST(\"zone\""));
+        assert_eq!(params["filter_0"], serde_json::json!("kitchen"));
+        assert_eq!(params["filter_1"], serde_json::json!(7));
+        assert_eq!(params["filter_2"], serde_json::json!(1.5));
+        assert_eq!(params["filter_3"], serde_json::json!(true));
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn binds_typed_timescale_filters_without_text_cast() {
+        use postgres::types::Type;
+        let columns = vec!["value".to_owned()];
+        let filters = [
+            (
+                "sensor".to_owned(),
+                super::FilterValue::Text("kitchen".to_owned()),
+            ),
+            ("zone".to_owned(), super::FilterValue::Integer(7)),
+            ("gain".to_owned(), super::FilterValue::Float(1.5)),
+            ("active".to_owned(), super::FilterValue::Boolean(true)),
+        ];
+        let spec = QuerySpec {
+            table: "measurements",
+            time_column: "time",
+            value_columns: &columns,
+            filters: &filters,
+        };
+        let query = build_timescale_query(&spec).unwrap();
+        assert!(query.contains("\"sensor\" = $3"));
+        assert!(query.contains("\"zone\" = $4"));
+        assert!(query.contains("\"gain\" = $5"));
+        assert!(query.contains("\"active\" = $6"));
+        assert!(!query.contains("CAST(\"zone\""));
+
+        let from = parse_db_timestamp("2026-01-02T00:00:00Z").unwrap();
+        let to = from + Duration::hours(1);
+        // These are the types PostgreSQL can infer from the filter columns.
+        let expected_types = [Type::TEXT, Type::INT4, Type::FLOAT4, Type::BOOL];
+        let bound = super::bind_timescale_filters(&filters, &expected_types).unwrap();
+        let params = super::timescale_parameters(&from, &to, &bound);
+        assert_eq!(params.len(), 6);
+        for (param, kind) in params[2..].iter().zip(expected_types) {
+            let mut encoded = Default::default();
+            param.to_sql_checked(&kind, &mut encoded).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn serializes_timescale_numeric_filters_at_the_inferred_width() {
+        use super::FilterValue::{Float, Integer};
+        use postgres::types::Type;
+
+        for (kind, value, expected) in [
+            (Type::INT2, Integer(2), &2_i16.to_be_bytes()[..]),
+            (Type::INT4, Integer(2), &2_i32.to_be_bytes()[..]),
+            (Type::INT8, Integer(2), &2_i64.to_be_bytes()[..]),
+            (Type::INT8, Integer(i64::MAX), &i64::MAX.to_be_bytes()[..]),
+            (Type::FLOAT4, Float(1.1), &1.1_f32.to_be_bytes()[..]),
+            (Type::FLOAT8, Float(1.1), &1.1_f64.to_be_bytes()[..]),
+        ] {
+            let parameter = super::bind_timescale_filter("value", &value, &kind).unwrap();
+            let mut encoded = Default::default();
+            parameter.to_sql_checked(&kind, &mut encoded).unwrap();
+            assert_eq!(&encoded[..], expected);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn reports_timescale_filter_range_and_type_errors() {
+        use super::FilterValue::{Float, Integer, Text};
+        use postgres::types::Type;
+
+        for (kind, value) in [
+            (Type::INT2, Integer(i64::from(i16::MAX) + 1)),
+            (Type::INT4, Integer(i64::from(i32::MIN) - 1)),
+            (Type::FLOAT4, Float(f64::MAX)),
+            (Type::FLOAT4, Float(f64::MIN_POSITIVE)),
+        ] {
+            let error = super::bind_timescale_filter("sensor_id", &value, &kind).unwrap_err();
+            assert!(
+                matches!(error, DatabaseError::FilterOutOfRange { column, expected }
+                if column == "sensor_id" && expected == kind)
+            );
+        }
+        let error =
+            super::bind_timescale_filter("sensor_id", &Text("2".into()), &Type::INT4).unwrap_err();
+        assert!(
+            matches!(error, DatabaseError::FilterType { column, expected }
+            if column == "sensor_id" && expected == Type::INT4)
+        );
+    }
+
+    #[test]
     #[cfg(feature = "postgres")]
     fn builds_a_parameterized_timescale_query_and_casts_values() {
         let columns = vec!["temperature".to_owned()];
-        let filters = [("entity_id".to_owned(), "kitchen".to_owned())];
+        let filters = [(
+            "entity_id".to_owned(),
+            super::FilterValue::Text("kitchen".to_owned()),
+        )];
         let spec = QuerySpec {
             table: "public.measurements",
             time_column: "recorded_at",
@@ -1067,7 +1263,7 @@ mod tests {
 
         assert!(query.contains("CAST(\"recorded_at\" AS TEXT)"));
         assert!(query.contains("CAST(\"temperature\" AS DOUBLE PRECISION)"));
-        assert!(query.contains("CAST(\"entity_id\" AS TEXT) = $3"));
+        assert!(query.contains("\"entity_id\" = $3"));
         assert!(query.contains("ORDER BY \"recorded_at\" ASC"));
         assert!(query.contains("\"recorded_at\" >= $1 AND \"recorded_at\" < $2"));
         let grid = crate::series::GridSpec::from_window(
@@ -1084,8 +1280,9 @@ mod tests {
         )
         .unwrap();
         let (from, to) = window.unwrap();
-        let params = super::timescale_parameters(&from, &to, &filters);
         use postgres::types::Type;
+        let bound = super::bind_timescale_filters(&filters, &[Type::TEXT]).unwrap();
+        let params = super::timescale_parameters(&from, &to, &bound);
         assert_eq!(params.len(), 3);
         for ((parameter, kind), expected) in params
             .iter()
@@ -1881,7 +2078,7 @@ query_interval = "90s"
                 "sensors",
                 "time",
                 &["value".into()],
-                vec![("bad.".into(), "x".into())],
+                vec![("bad.".into(), super::FilterValue::Text("x".into()))],
                 None
             ),
             Err(DatabaseError::InvalidIdentifier(_))
