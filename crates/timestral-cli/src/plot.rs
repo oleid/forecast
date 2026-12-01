@@ -16,6 +16,7 @@ pub fn write_html(
     actual_grid: &GridSpec,
     forecast: &Forecast,
     plot_days: u64,
+    plot_cdn: bool,
 ) -> Result<()> {
     let html = render_html(
         target_names,
@@ -26,6 +27,7 @@ pub fn write_html(
         actual_grid,
         forecast,
         plot_days,
+        plot_cdn,
     )?;
     std::fs::write(path, html)
         .with_context(|| format!("Failed to write plot to {}", path.display()))
@@ -40,6 +42,7 @@ fn render_html(
     actual_grid: &GridSpec,
     forecast: &Forecast,
     plot_days: u64,
+    plot_cdn: bool,
 ) -> Result<String> {
     let (batch_size, num_variates, horizon, _) = forecast.shape();
     ensure!(batch_size == 1, "Plotting requires a single forecast batch");
@@ -180,26 +183,34 @@ fn render_html(
             }
         ]);
         let config = json!({"responsive": true, "displaylogo": false});
-        let html_json = format!(
-            "Plotly.newPlot({},{},{},{});",
-            safe_json(&json!(plot_id)),
-            safe_json(&figure),
-            safe_json(&layout),
-            safe_json(&config)
-        );
+        let plot_spec = safe_json(&json!({
+            "data": figure,
+            "layout": layout,
+            "config": config
+        }));
         options.push_str(&format!(
             "<option value=\"{plot_id}\">{}</option>",
             escape_html(name)
         ));
         views.push_str(&format!(
-            "<section class=\"plot-view\" id=\"{plot_id}\"{}><div class=\"plot\"></div><script>{html_json}</script></section>",
+            "<section class=\"plot-view\" id=\"{plot_id}\"{}><div class=\"plot\"></div><script type=\"application/json\" class=\"plot-data\">{plot_spec}</script></section>",
             if variable == 0 { "" } else { " hidden" }
         ));
     }
 
-    Ok(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Timestral forecast backtest</title><style>body{{font:14px system-ui,sans-serif;margin:1.5rem;color:#222}}label{{margin-right:.5rem}}select{{font:inherit;padding:.25rem}}.plot-view{{width:100%;height:min(75vh,720px);min-height:360px}}.plot{{width:100%;height:100%}}</style>{}<script>document.addEventListener('DOMContentLoaded',()=>{{const selector=document.getElementById('series-selector');selector.addEventListener('change',()=>{{document.querySelectorAll('.plot-view').forEach(view=>{{view.hidden=view.id!==selector.value;if(!view.hidden)Plotly.Plots.resize(view.querySelector('.plot'));}});}});}});</script></head><body><label for=\"series-selector\">Target series:</label><select id=\"series-selector\">{options}</select>{views}</body></html>",
+    let plotly_sources = if plot_cdn {
+        String::new()
+    } else {
         plotly::Plot::offline_js_sources()
+    };
+    let plotly_cdn_loader = if plot_cdn {
+        "<div id=\"plotly-load-error\" hidden>Plotly.js could not be loaded from the CDN. Check your internet connection and reload this page.</div><script src=\"https://cdn.plot.ly/plotly-basic-3.0.1.min.js\" onerror=\"document.getElementById('plotly-load-error').hidden=false\"></script>"
+    } else {
+        ""
+    };
+
+    Ok(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Timestral forecast backtest</title><style>body{{font:14px system-ui,sans-serif;margin:1.5rem;color:#222}}label{{margin-right:.5rem}}select{{font:inherit;padding:.25rem}}.plot-view{{width:100%;height:min(75vh,720px);min-height:360px}}.plot{{width:100%;height:100%}}</style>{plotly_sources}<script>document.addEventListener('DOMContentLoaded',()=>{{const selector=document.getElementById('series-selector');const views=Array.from(document.querySelectorAll('.plot-view'));const initialize=view=>{{if(!window.Plotly){{const error=document.getElementById('plotly-load-error');if(error)error.hidden=false;return;}}const plot=view.querySelector('.plot');if(view.dataset.plotState==='ready'){{Plotly.Plots.resize(plot);return;}}if(view.dataset.plotState==='pending')return;const spec=JSON.parse(view.querySelector('.plot-data').textContent);view.dataset.plotState='pending';Plotly.newPlot(plot,spec.data,spec.layout,spec.config).then(()=>{{view.dataset.plotState='ready';if(!view.hidden)Plotly.Plots.resize(plot);}}).catch(error=>{{delete view.dataset.plotState;console.error('Failed to render plot',error);}});}};const showSelected=()=>{{views.forEach(view=>{{view.hidden=view.id!==selector.value;}});const selected=document.getElementById(selector.value);if(selected)initialize(selected);}};selector.addEventListener('change',showSelected);window.addEventListener('resize',()=>{{const visible=views.find(view=>!view.hidden&&view.dataset.plotState==='ready');if(visible&&window.Plotly)Plotly.Plots.resize(visible.querySelector('.plot'));}});showSelected();}});</script></head><body><label for=\"series-selector\">Target series:</label><select id=\"series-selector\">{options}</select>{plotly_cdn_loader}{views}</body></html>"
     ))
 }
 
@@ -346,10 +357,19 @@ mod tests {
             &actual_grid,
             &forecast,
             7,
+            false,
         )
         .unwrap();
 
         assert!(html.contains("Plotly.newPlot"));
+        assert_eq!(html.matches("class=\"plot-data\"").count(), 2);
+        assert_eq!(
+            html.matches("Plotly.newPlot(plot,spec.data,spec.layout,spec.config)")
+                .count(),
+            1
+        );
+        assert!(html.contains("window.addEventListener('resize'"));
+        assert!(html.contains("if(!view.hidden)Plotly.Plots.resize(plot)"));
         assert!(html.contains("Central 90% interval"));
         assert!(html.contains("Filled context"));
         assert!(html.contains("connectgaps"));
@@ -357,6 +377,31 @@ mod tests {
         assert!(html.contains("2026-01-12T00:00:00Z"));
         assert!(html.contains("<option value=\"series-plot-1\">temperature</option>"));
         assert!(!html.contains("<script src=\"https://"));
+
+        let cdn_html = render_html(
+            &names,
+            &context,
+            &filled,
+            &actual,
+            &context_grid,
+            &actual_grid,
+            &forecast,
+            7,
+            true,
+        )
+        .unwrap();
+        assert!(cdn_html.contains("https://cdn.plot.ly/plotly-basic-3.0.1.min.js"));
+        assert!(cdn_html.contains("Plotly.newPlot"));
+        assert_eq!(cdn_html.matches("class=\"plot-data\"").count(), 2);
+        assert_eq!(
+            cdn_html
+                .matches("Plotly.newPlot(plot,spec.data,spec.layout,spec.config)")
+                .count(),
+            1
+        );
+        assert!(cdn_html.contains("2026-01-03T00:00:00Z"));
+        assert!(cdn_html.contains("Plotly.js could not be loaded from the CDN"));
+        assert!(cdn_html.len() < html.len());
     }
 
     #[test]
@@ -379,6 +424,7 @@ mod tests {
             &actual_grid,
             &forecast,
             0,
+            false,
         )
         .unwrap();
 
@@ -407,6 +453,7 @@ mod tests {
             &actual_grid,
             &forecast,
             7,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -425,6 +472,7 @@ mod tests {
             &actual_grid,
             &forecast,
             0,
+            false,
         )
         .unwrap();
         assert!(
@@ -454,6 +502,7 @@ mod tests {
             &actual_grid,
             &forecast,
             7,
+            false,
         )
         .unwrap();
         assert!(html.contains("\"xaxis\":{\"title\":\"Step\",\"type\":\"linear\"}"));

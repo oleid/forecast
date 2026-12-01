@@ -1,6 +1,6 @@
 # timestral-cli
 
-Command-line inference for the `burn-timestral` library. The CLI accepts CSV input, InfluxDB 3, or TimescaleDB and saves a self-contained interactive HTML backtest plot.
+Command-line inference for the `burn-timestral` library. The CLI accepts CSV input, InfluxDB 3, or TimescaleDB and saves an interactive HTML backtest plot.
 
 **Build note:** the default build enables the no  `gpu` feature. Enable `vulkan` or `metal` feature depending on your platform. There is also a `cpu` feature feature, which enables an alternative CPU-only backend. It may or may be not faster than the default.
 
@@ -83,7 +83,7 @@ An empty CSV value or database `NULL` ends the previous observation's validity. 
 
 ## Backtest plot
 
-Every run is a backtest; there is no live mode. The interactive, self-contained HTML output defaults to `timestral_forecast.html`; use `--out-plot path.html` to choose another path. The plot gives each target series its own selectable view and shows the context, marked filled context points, the forecast start, median, central 90% band, and actual values with missing intervals left as visible gaps. Plotly JavaScript is embedded, so the file works offline. On timestamped data, the initial view shows the last seven context days; use `--plot-days 0` to show the full context. For untimestamped CSV, the full context is shown on a step axis. Changing this display range never changes model inputs. The CLI reports successful database query-window sizes and the forecast start on stderr, then prints the plot path after writing it.
+Every run is a backtest; there is no live mode. The interactive HTML output defaults to `timestral_forecast.html`; use `--out-plot path.html` to choose another path. The plot gives each target series its own selectable view and shows the context, marked filled context points, the forecast start, median, central 90% band, and actual values with missing intervals left as visible gaps. By default, Plotly JavaScript is embedded, so the file works offline. Use `--plot-cdn` to make the HTML smaller by loading Plotly.js from the Plotly CDN instead; opening that file requires internet access, while its plot data remain embedded locally. On timestamped data, the initial view shows the last seven context days; use `--plot-days 0` to show the full context. For untimestamped CSV, the full context is shown on a step axis. Changing this display range never changes model inputs. The CLI reports successful database query-window sizes and the forecast start on stderr, then prints the plot path after writing it.
 
 ## Historical covariates
 

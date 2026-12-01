@@ -64,6 +64,7 @@ fn run(options: CliOptions) -> Result<()> {
         &output.inputs.actual_grid,
         &output.forecast,
         options.plot_days,
+        options.plot_cdn,
     )?;
     writeln!(
         io::stderr().lock(),
@@ -185,7 +186,7 @@ HORIZON accepts a positive step count or a duration such as 72h; durations requi
 Series can override --fill and --max-fill-gap with fill and max_fill_gap. Gaps longer than the limit
 are left missing with a warning. Without a fill rule, gaps are never filled and remain masked with a warning;
 unfillable gaps also remain masked. The per-series max_hold setting controls raw values before aggregation.
-Plots are saved as standalone HTML; use --out-plot to change the path and --plot-days to adjust the initial time view."#
+Plots are saved as standalone HTML; use --out-plot to change the path, --plot-days to adjust the initial time view, and --plot-cdn to load Plotly.js from a CDN."#
 )]
 struct CliOptions {
     /// CSV file path; omit for database input.
@@ -199,6 +200,9 @@ struct CliOptions {
     /// Number of context days shown initially; 0 displays the full timestamped context.
     #[arg(long, default_value_t = 7)]
     plot_days: u64,
+    /// Load Plotly.js from a CDN instead of embedding it in the HTML file.
+    #[arg(long)]
+    plot_cdn: bool,
     /// Skip the first row of the CSV file as a header.
     #[arg(long)]
     headers: bool,
@@ -342,7 +346,7 @@ impl From<Variant> for TimestralVariant {
 #[cfg(test)]
 mod tests {
     use super::{Aggregation, Backend, CliOptions, HorizonSpec, NonZeroUsize, Variant};
-    use clap::{ValueEnum, error::ErrorKind};
+    use clap::error::ErrorKind;
     use forecast_pipeline::{FillMethod, TimestralVariant};
     use std::{
         ffi::OsString,
@@ -355,6 +359,12 @@ mod tests {
                 .chain(arguments.iter().copied())
                 .map(OsString::from),
         )
+    }
+
+    #[test]
+    fn plot_cdn_is_opt_in() {
+        assert!(!parse(&["series.csv", "24"]).unwrap().plot_cdn);
+        assert!(parse(&["series.csv", "24", "--plot-cdn"]).unwrap().plot_cdn);
     }
 
     #[test]
@@ -875,6 +885,7 @@ mod tests {
         assert!(!help.to_string().contains("--value-columns"));
         assert!(help.to_string().contains("--time-column <TIME_COLUMN>"));
         assert!(help.to_string().contains("--value-column <VALUE_COLUMN>"));
+        assert!(help.to_string().contains("--plot-cdn"));
         assert!(
             help.to_string()
                 .contains("timestral-cli 24 --connection solar-prod")
